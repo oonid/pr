@@ -2709,7 +2709,7 @@ mod tests {
         ] {
             assert!(args.iter().any(|a| a == expected), "missing {}", expected);
         }
-        assert!(args.iter().any(|a| a.ends_with(":/tmp")));
+        assert!(!args.iter().any(|a| a.ends_with(":/tmp")));
     }
 
     #[test]
