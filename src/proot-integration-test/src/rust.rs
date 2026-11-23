@@ -1,13 +1,23 @@
+use super::git::GitHome;
 use super::TestResult;
 use std::time::Instant;
 
 const CMD_TIMEOUT_SECS: u64 = 30;
 
 fn run_sh_timed(label: &str, cmd: &str) -> Result<std::process::Output, String> {
+    let mut command = std::process::Command::new("/bin/sh");
+    command.args(["-c", cmd]);
+    run_timed(label, cmd, command)
+}
+
+fn run_timed(
+    label: &str,
+    cmd: &str,
+    mut command: std::process::Command,
+) -> Result<std::process::Output, String> {
     eprintln!("  [rust] {} start: {}", label, cmd);
     let start = Instant::now();
-    let child = std::process::Command::new("/bin/sh")
-        .args(["-c", cmd])
+    let child = command
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -123,18 +133,9 @@ pub fn test_cargo_with_vcs() -> TestResult {
         return Err("stale .git/config.lock exists after remove_dir_all".to_string());
     }
 
-    let cfg = run_sh_timed(
-        "mkdir git config",
-        "mkdir -p /root/.config/git && touch /root/.config/git/config 2>&1",
-    )?;
-    if !cfg.status.success() {
-        return Err(format!(
-            "mkdir git config: {:?}",
-            std::str::from_utf8(&cfg.stdout).unwrap_or("")
-        ));
-    }
-
-    let out = run_sh_timed("cargo new (vcs)", "cargo new /tmp/pit-cargo-vcs 2>&1")?;
+    let home = GitHome::new()?;
+    let new_cmd = "cargo new /tmp/pit-cargo-vcs 2>&1";
+    let out = run_timed("cargo new (vcs)", new_cmd, home.command(new_cmd))?;
     if !out.status.success() {
         let _ = std::fs::remove_dir_all("/tmp/pit-cargo-vcs");
         return Err(format!(
@@ -143,10 +144,8 @@ pub fn test_cargo_with_vcs() -> TestResult {
         ));
     }
 
-    let out2 = run_sh_timed(
-        "cargo build (vcs)",
-        "cd /tmp/pit-cargo-vcs && cargo build 2>&1",
-    )?;
+    let build_cmd = "cd /tmp/pit-cargo-vcs && cargo build 2>&1";
+    let out2 = run_timed("cargo build (vcs)", build_cmd, home.command(build_cmd))?;
     let build_ok = out2.status.success();
     let _ = std::fs::remove_dir_all("/tmp/pit-cargo-vcs");
     if build_ok {
