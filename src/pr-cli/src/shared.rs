@@ -450,9 +450,6 @@ pub fn build_proot_args(
     use std::path::Path;
 
     let prefix = get_prefix();
-    let cache_dir = std::env::var("PROOT_TMP_DIR")
-        .or_else(|_| std::env::var("TMPDIR"))
-        .unwrap_or_else(|_| format!("{}/tmp", prefix));
 
     let l2s_dir = format!("{}/.l2s", rootfs);
     match lstat_in_rootfs(Path::new(rootfs), ".l2s") {
@@ -531,6 +528,12 @@ pub fn build_proot_args(
     {
         let _ = std::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o1777));
     }
+    if !lstat_in_rootfs(Path::new(rootfs), "tmp").is_some_and(|m| m.is_dir()) {
+        msg_warning(&format!(
+            "{} is not a directory: this session has no usable /tmp",
+            tmp_dir
+        ));
+    }
     args.extend(rootfs_bind(rootfs, "tmp", "/dev/shm", true));
 
     args.push("--bind=/dev".to_string());
@@ -555,8 +558,6 @@ pub fn build_proot_args(
     if Path::new("/sys/fs/selinux").exists() {
         args.extend(rootfs_bind(rootfs, "sys/.empty", "/sys/fs/selinux", true));
     }
-
-    args.push(format!("--bind={}:{}", cache_dir, "/tmp"));
 
     args.push("-L".to_string());
 
@@ -997,6 +998,71 @@ mod tests {
     }
 
     #[test]
+    fn proot_args_do_not_bind_the_app_cache_at_tmp() {
+        let _guard = env_lock().lock().expect("lock env");
+        let saved = std::env::var_os("PROOT_TMP_DIR");
+        let base = unique_temp_dir("pr-cli-shared-proot-no-cache-bind");
+        let cache = base.join("cache");
+        let rootfs = base.join("rootfs");
+        fs::create_dir_all(&cache).expect("create cache");
+        fs::create_dir_all(&rootfs).expect("create rootfs");
+        std::env::set_var("PROOT_TMP_DIR", &cache);
+
+        let args = build_proot_args(rootfs.to_str().expect("path"), true, false, &[]);
+        restore_var("PROOT_TMP_DIR", saved);
+
+        let cache_str = cache.to_str().expect("path");
+        assert!(!args.iter().any(|a| a.contains(cache_str)), "{:?}", args);
+        assert!(!args.iter().any(|a| a.ends_with(":/tmp")), "{:?}", args);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn the_rootfs_tmp_is_created_sticky_when_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = env_lock().lock().expect("lock env");
+        let base = unique_temp_dir("pr-cli-shared-proot-tmp-sticky");
+        let rootfs = base.join("rootfs");
+        fs::create_dir_all(&rootfs).expect("create rootfs");
+
+        build_proot_args(rootfs.to_str().expect("path"), true, false, &[]);
+
+        let meta = fs::symlink_metadata(rootfs.join("tmp")).expect("stat tmp");
+        assert!(meta.is_dir());
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o1777);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_symlinked_rootfs_tmp_is_not_used() {
+        let _guard = env_lock().lock().expect("lock env");
+        let base = unique_temp_dir("pr-cli-shared-proot-tmp-symlink");
+        let rootfs = base.join("rootfs");
+        let outside = base.join("outside");
+        fs::create_dir_all(&rootfs).expect("create rootfs");
+        fs::create_dir_all(&outside).expect("create outside");
+        std::os::unix::fs::symlink(&outside, rootfs.join("tmp")).expect("symlink tmp");
+        let rootfs_str = rootfs.to_str().expect("path");
+
+        let args = build_proot_args(rootfs_str, true, false, &[]);
+
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.contains(&format!("{}/tmp", rootfs_str))),
+            "{:?}",
+            args
+        );
+        assert!(!args.iter().any(|a| a.ends_with(":/tmp")), "{:?}", args);
+        assert!(fs::symlink_metadata(rootfs.join("tmp"))
+            .expect("stat tmp")
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_dir(&outside).expect("read outside").count(), 0);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
     fn proot_args_skip_bind_sources_that_are_symlinks() {
         let _guard = env_lock().lock().expect("lock env");
         let saved_l2s = std::env::var_os("PROOT_L2S_DIR");
@@ -1291,7 +1357,6 @@ mod tests {
         assert!(args.contains(&String::from("--bind=/sys")));
         assert!(args.contains(&String::from("--bind=/proc/self/fd:/dev/fd")));
         assert!(args.contains(&String::from("--bind=/dev/urandom:/dev/random")));
-        assert!(args.contains(&format!("--bind={}:/tmp", tmpdir)));
         assert!(!args.contains(&String::from("--link2symlink")));
 
         std::env::remove_var("APP_PREFIX");
