@@ -108,12 +108,13 @@ fn refresh_resolv_conf(rootfs: &Path) {
     let Ok(path) = crate::oci::resolve_in_root(rootfs, Path::new("etc/resolv.conf"), false) else {
         return;
     };
-    let resolv_conf_path = path.to_string_lossy().into_owned();
-    let existing = read_existing_resolv_conf(&resolv_conf_path);
+    let existing = read_existing_resolv_conf(&path.to_string_lossy());
     if resolv_conf_is_managed(existing.as_deref()) {
-        let _ = write_resolv_conf(
-            &resolv_conf_path,
+        let _ = write_rootfs_file(
+            rootfs,
+            "etc/resolv.conf",
             &resolv_conf_contents(&network_dns_servers()),
+            Some(0o644),
         );
     }
 }
@@ -623,6 +624,90 @@ mod tests {
             fs::read_to_string(outside.join("resolv.conf")).unwrap(),
             managed
         );
+        let _ = fs::remove_dir_all(tmp_dir);
+    }
+
+    #[test]
+    fn refresh_resolv_conf_never_writes_through_its_temporary_name() {
+        let tmp_dir = unique_temp_dir("pr-cli-login-resolv-tmpname");
+        let outside = tmp_dir.join("outside");
+        fs::create_dir_all(&outside).expect("create outside");
+        let target = outside.join("target");
+        fs::write(&target, "host\n").expect("seed host file");
+        let rootfs = tmp_dir.join("rootfs");
+        fs::create_dir_all(rootfs.join("etc")).expect("create etc");
+        let planted = format!("etc/resolv.conf.pr-cli.{}", std::process::id());
+        std::os::unix::fs::symlink(&target, rootfs.join(&planted)).expect("plant symlink");
+        let target_hidden = outside.join("target-hidden");
+        fs::write(&target_hidden, "host\n").expect("seed second host file");
+        let planted_hidden = format!("etc/.resolv.conf.pr-cli.{}", std::process::id());
+        std::os::unix::fs::symlink(&target_hidden, rootfs.join(&planted_hidden))
+            .expect("plant hidden symlink");
+
+        refresh_resolv_conf(&rootfs);
+
+        assert_eq!(fs::read_to_string(&target).unwrap(), "host\n");
+        assert_eq!(fs::read_to_string(&target_hidden).unwrap(), "host\n");
+        let written = fs::read_to_string(rootfs.join("etc/resolv.conf")).expect("read resolv.conf");
+        assert!(
+            written.starts_with(crate::shared::RESOLV_CONF_MARKER),
+            "{}",
+            written
+        );
+        assert!(written.contains("nameserver "), "{}", written);
+        let _ = fs::remove_dir_all(tmp_dir);
+    }
+
+    #[test]
+    fn refresh_resolv_conf_leaves_no_temporary_file() {
+        let tmp_dir = unique_temp_dir("pr-cli-login-resolv-replace");
+        let etc = tmp_dir.join("rootfs/etc");
+        fs::create_dir_all(&etc).expect("create etc");
+        fs::write(
+            etc.join("resolv.conf"),
+            "nameserver 8.8.8.8\nnameserver 8.8.4.4\n",
+        )
+        .expect("seed");
+
+        refresh_resolv_conf(&tmp_dir.join("rootfs"));
+
+        let written = fs::read_to_string(etc.join("resolv.conf")).expect("read");
+        assert!(
+            written.starts_with(crate::shared::RESOLV_CONF_MARKER),
+            "{}",
+            written
+        );
+        let names: Vec<_> = fs::read_dir(&etc)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("resolv.conf")]);
+        let _ = fs::remove_dir_all(tmp_dir);
+    }
+
+    #[test]
+    fn refresh_resolv_conf_replaces_a_dangling_relative_symlink_with_a_file() {
+        let tmp_dir = unique_temp_dir("pr-cli-login-resolv-dangling");
+        let rootfs = tmp_dir.join("rootfs");
+        fs::create_dir_all(rootfs.join("etc")).expect("create etc");
+        std::os::unix::fs::symlink(
+            "../run/systemd/resolve/stub-resolv.conf",
+            rootfs.join("etc/resolv.conf"),
+        )
+        .expect("symlink");
+
+        refresh_resolv_conf(&rootfs);
+
+        let meta = fs::symlink_metadata(rootfs.join("etc/resolv.conf")).expect("lstat");
+        assert!(meta.file_type().is_file());
+        let written = fs::read_to_string(rootfs.join("etc/resolv.conf")).expect("read");
+        assert!(
+            written.starts_with(crate::shared::RESOLV_CONF_MARKER),
+            "{}",
+            written
+        );
+        assert!(written.contains("nameserver "), "{}", written);
+        assert!(!rootfs.join("run").exists());
         let _ = fs::remove_dir_all(tmp_dir);
     }
 

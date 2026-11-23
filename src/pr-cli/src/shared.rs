@@ -57,16 +57,6 @@ pub fn resolv_conf_contents(network: &[String]) -> String {
     contents
 }
 
-/// Replace resolv.conf atomically: running sessions re-read it on every lookup, so a truncate-then-write
-/// could hand them an empty file. A symlink in its place is replaced, not followed.
-pub fn write_resolv_conf(path: &str, contents: &str) -> std::io::Result<()> {
-    let tmp = format!("{}.pr-cli.{}", path, std::process::id());
-    std::fs::write(&tmp, contents)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
-}
-
 pub fn read_rootfs_file(
     rootfs: &std::path::Path,
     relative: &str,
@@ -522,13 +512,14 @@ pub fn build_proot_args(
         args.push(format!("--bind={}", prefix));
     }
 
-    if !ensure_rootfs_tmp(rootfs) {
+    if ensure_rootfs_tmp(rootfs) {
+        args.extend(rootfs_bind(rootfs, "tmp", "/dev/shm", true));
+    } else {
         msg_warning(&format!(
-            "{}/tmp is not a directory: this session has no usable /tmp",
+            "{}/tmp is not a directory: /dev/shm is not mounted and /tmp may not be usable",
             rootfs
         ));
     }
-    args.extend(rootfs_bind(rootfs, "tmp", "/dev/shm", true));
 
     args.push("--bind=/dev".to_string());
     args.push("--bind=/proc".to_string());
@@ -719,30 +710,6 @@ mod tests {
             nameservers(&resolv_conf_contents(&[])),
             ["8.8.8.8", "8.8.4.4"]
         );
-    }
-
-    #[test]
-    fn write_resolv_conf_replaces_file_atomically_without_leftovers() {
-        // temp_dir() reads TMPDIR, which other tests change under this lock.
-        let _guard = env_lock().lock().expect("lock env");
-        let dir = std::env::temp_dir().join(format!("pr-cli-resolv-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create dir");
-        let path = dir.join("resolv.conf");
-        std::os::unix::fs::symlink("/run/systemd/resolve/stub-resolv.conf", &path)
-            .expect("symlink");
-
-        write_resolv_conf(path.to_str().unwrap(), "nameserver 192.0.2.1\n").expect("write");
-
-        let meta = fs::symlink_metadata(&path).expect("meta");
-        assert!(meta.file_type().is_file());
-        assert_eq!(fs::read_to_string(&path).unwrap(), "nameserver 192.0.2.1\n");
-        let names: Vec<_> = fs::read_dir(&dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(names, vec![std::ffi::OsString::from("resolv.conf")]);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
