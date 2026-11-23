@@ -126,7 +126,7 @@ pr-cli embeds the guest test binary (`include_bytes!` in `cmd_test.rs`), so buil
 ```bash
 (cd src/proot-integration-test && cargo build --target aarch64-linux-android --release)
 (cd src/pr-cli && cargo test)
-# 360 tests: 331 library unit + 15 binary (13 main.rs + 2 enosys_test) + 14 integration (plugin parsers)
+# 372 tests: 343 library unit + 15 binary (13 main.rs + 2 enosys_test) + 14 integration (plugin parsers)
 ```
 
 ### On-device integration tests
@@ -222,6 +222,7 @@ Commit message policy:
 6. **TLS alignment** — proot needs 64-byte PT_TLS alignment for Bionic. Build script patches this.
 7. **Fake root required** — `--change-id=0:0` (proot `-0`) must always be passed. dpkg and other tools check `getuid() == 0`.
 8. **Kernel release format** — `--kernel-release` takes ONLY the release string (e.g. `6.17.0-pr`), NOT the full `uname` output. The libc6 preinst script parses this with shell arithmetic.
+9. **Per-container `/tmp`** — a guest's `/tmp` is `<rootfs>/tmp` (persists with the container, removed with it). proot's temporary files and the SIGSYS log stay in `PROOT_TMP_DIR`, the app's cache; they no longer appear at a guest's `/tmp`, but a non-isolated session can still reach them by full path, as it can every app file, and an `--isolated` session cannot. Test deploys `/tmp/pit-<pid>-<hex>` and removes it; a Test killed mid-run can leave it, and the next Test on that container removes it.
 
 ## Superpowers Workflow
 

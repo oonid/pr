@@ -17,12 +17,15 @@ Result: **55/55 pass** on Alpine and Ubuntu 26.04 (Android 16, 2026-10); **66/66
   pre-compiled guest binary (embedded via `include_bytes!`) to the rootfs, invokes proot
   per-suite, captures merged stdout+stderr, parses TAP, presents results.
 - **Multi-distro**: works with any installed distro (Alpine, Debian, etc.) — the guest
-  binary is statically available in the APK and deployed to `/tmp/pit` inside proot.
+  binary is statically available in the APK and deployed to `/tmp/pit-<pid>-<hex>` inside the
+  container.
 
 ### Three-stage pipeline
 
 1. **Install tools** via proot+sh (`apk add` / `apt install`) — only if `rustc` not present
-2. **Deploy test binary** from embedded bytes (`include_bytes!`) to `{cache_dir}/pit`
+2. **Deploy test binary** from embedded bytes (`include_bytes!`) to `/tmp/pit-<pid>-<hex>` in the
+   container (`<rootfs>/tmp`; `<hex>` is the time in nanoseconds), created exclusively, without
+   following a symlink, mode 0755, and removed on every path that returns
 3. **Run binary per-suite** inside proot, capture TAP output, parse and report results
 
 ---
@@ -52,6 +55,14 @@ src/proot-integration-test/
 The `exit` suite is not in the guest binary: a program inside proot cannot see proot's own exit status,
 so pr-cli runs it itself (`run_exit_suite` in `src/pr-cli/src/cmd_test.rs`), starting proot as the
 other suites do, with `--kill-on-exit`, and checking the status it exits with.
+
+Test runs the processes from a clean environment, as login does, and reads stderr on its own thread.
+The isolated readlink alias stays in `PROOT_TMP_DIR` (the app's cache). The git suite and the rust
+suite's vcs test run under a temporary HOME, so the user's `~/.gitconfig` is not touched;
+`CARGO_HOME` and `RUSTUP_HOME` stay at the real ones. A Test that is killed mid-run (cancelled in
+the app, SIGKILL) can leave `/tmp/pit-<pid>-<hex>` in the container's `/tmp`; the next Test on that
+container removes it, once the killed Test's pid is no longer alive. Each container's `/tmp` is
+`<rootfs>/tmp`, so it persists with the container and is removed with it.
 
 ---
 
@@ -199,9 +210,9 @@ Each test calls `chroot()` in a forked child, so the runner keeps its root.
 4. **fchown of a closed fd is EBADF** — also `fchown(AT_FDCWD)`
 5. **file owner follows the effective ids** — after `setegid(1000)` and `seteuid(1000)` in a
    forked child, `stat()` and `statx()` show a file in `/var/tmp` as 1000:1000
-6. **a new file in /tmp has the fake owner and group** — in the app `/tmp` is the app's cache
-   dir, setgid to its cache group; the file must still show `geteuid():getegid()`. Under
-   `run-as` and in the VM `/tmp` is not the cache dir, so only the in-app run exercises it
+6. **a new file in /tmp has the fake owner and group** — the file must show
+   `geteuid():getegid()`. `/tmp` is `<rootfs>/tmp` everywhere now, so the app's cache group no
+   longer reaches it; the check stays as a guard
 7. **utimensat reports errors fake root does not hide** — setting the times of an existing
    file succeeds; invalid flags are EINVAL, a closed fd is EBADF, and a relative path with a
    closed dirfd is EBADF (fake root turns only EPERM, EACCES and a masked ENOENT into success)
@@ -285,8 +296,9 @@ Available suites: distro, clone, readlink, readlink-isolated, gcc, rust, git, pi
 
 **Test** (BugReport icon) in the ⋮ menu of each installed container row (Play, then ⋮ → Test / Remove).
 Runs `pr-cli test <distro>` via `DistroOperations.test` (`PrCliCommand`), output shown in the output sheet
-with ANSI escape code stripping. Sets `PROOT_TMP_DIR` + `TMPDIR` to `app.cacheDir`. Cancel stops the
-run; rotating the screen keeps it.
+with ANSI escape code stripping. Sets `PROOT_TMP_DIR` + `TMPDIR` to `app.cacheDir`, where proot's
+temporary files and SIGSYS log stay: not at a guest's `/tmp`, though a non-isolated session can
+still reach them by full path. Cancel stops the run; rotating the screen keeps it.
 
 ---
 
@@ -307,7 +319,7 @@ Affected code (all fixed):
 
 `PROOT_TMP_DIR` / `TMPDIR` not set in `adb shell run-as` context. The fallback was
 `/tmp` which isn't writable on Android. Fixed in `shared.rs` and `cmd_test.rs` to use
-`{prefix}/tmp` as fallback.
+`{prefix}/tmp` as fallback. That is proot's temporary directory only; a guest's `/tmp` is `<rootfs>/tmp`.
 
 ### readlink error reporting
 

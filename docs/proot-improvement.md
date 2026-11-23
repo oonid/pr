@@ -999,9 +999,10 @@ before the kernel's seccomp check (Linux 4.8+), so this path is not reached.
 ## 35. The app's cache group maps to the fake group
 
 Android gives every app a cache group (`multiuser_get_cache_gid`: app id - 10000 + 20000,
-`u0_a515_cache` = 20515 for uid 10515), and the app's cache dir is setgid to it. pr-cli binds
-that dir at `/tmp`, so every file created there carried gid 20515, which the owner rule did
-not map: `ls -l /tmp` showed `root 20515` in a fake-root session.
+`u0_a515_cache` = 20515 for uid 10515), and the app's cache dir is setgid to it. pr-cli bound
+that dir at `/tmp` (until 2026-11, when each container got its own `<rootfs>/tmp`), so every
+file created there carried gid 20515, which the owner rule did not map: `ls -l /tmp` showed
+`root 20515` in a fake-root session.
 
 At initialization fake_id0 computes the cache gid from the real uid and keeps it in
 `Config.app_cache_gid` only if PRoot's process is in that group (an app process is; `run-as`,

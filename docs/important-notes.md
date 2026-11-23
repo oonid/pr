@@ -235,6 +235,19 @@ it. The bind sources under the rootfs (`tmp`, `proc/.*`, `sys/.empty`) are bound
 are the expected type (a real directory or regular file; any symlink is refused); otherwise
 `pr-cli` prints a warning on stderr and starts without that bind.
 
+### Per-container `/tmp`
+
+A container's `/tmp` is its own `<rootfs>/tmp` (also bound at `/dev/shm`), no longer the app's cache
+directory. It persists with the container, is kept as the user left it at login and boot, and is
+removed with the container. Containers no longer share sockets or lock files at `/tmp`, and clearing
+the app's cache does not reach it. proot's temporary files and the SIGSYS log (`sigsys-log.txt`) stay
+in `PROOT_TMP_DIR`, the app's cache, so they no longer appear at a guest's `/tmp`. A non-isolated
+session (the app's terminal login, most Test suites) binds the app's directories and can still reach
+them, and another container's `<rootfs>/tmp`, by full path, as it can every app file; an `--isolated`
+session cannot. If `<rootfs>/tmp` is not a directory, pr-cli warns that `/dev/shm` is not mounted and
+`/tmp` may not be usable. Test deploys its binary as `/tmp/pit-<pid>-<hex>` and removes it; a Test
+killed mid-run can leave that file until the next Test on that container removes it.
+
 ### `touch` silently failed inside proot (fixed)
 
 `touch` and Python's `Path.touch()` call `utimensat` on the path first and create
@@ -308,7 +321,8 @@ the public servers as fallback (three nameservers at most), and refreshes the fi
 A resolv.conf without pr-cli's marker line (and not an old pr-cli default) is left alone. IPv6
 servers are passed only when the network has an IPv6 default route; otherwise (seen: IPv6-only
 DNS on mobile data) glibc would wait out its timeout on them before every lookup. The file is
-replaced atomically (temporary file + rename), and one that cannot be read as text is left alone.
+replaced atomically (an exclusively created temporary file + rename, so a name planted by a guest is
+never written through), and one that cannot be read as text is left alone.
 
 ### Login user: home only, always fake root and `/bin/sh`
 
