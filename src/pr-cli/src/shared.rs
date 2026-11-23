@@ -446,7 +446,6 @@ pub fn build_proot_args(
     no_link2symlink: bool,
     custom_bind: &[String],
 ) -> Vec<String> {
-    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
     let prefix = get_prefix();
@@ -523,15 +522,10 @@ pub fn build_proot_args(
         args.push(format!("--bind={}", prefix));
     }
 
-    let tmp_dir = format!("{}/tmp", rootfs);
-    if lstat_in_rootfs(Path::new(rootfs), "tmp").is_none() && std::fs::create_dir(&tmp_dir).is_ok()
-    {
-        let _ = std::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o1777));
-    }
-    if !lstat_in_rootfs(Path::new(rootfs), "tmp").is_some_and(|m| m.is_dir()) {
+    if !ensure_rootfs_tmp(rootfs) {
         msg_warning(&format!(
-            "{} is not a directory: this session has no usable /tmp",
-            tmp_dir
+            "{}/tmp is not a directory: this session has no usable /tmp",
+            rootfs
         ));
     }
     args.extend(rootfs_bind(rootfs, "tmp", "/dev/shm", true));
@@ -577,6 +571,16 @@ pub fn build_proot_args(
     args.push("--cwd=/".to_string());
 
     args
+}
+
+pub fn ensure_rootfs_tmp(rootfs: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::path::Path::new(rootfs);
+    let tmp_dir = root.join("tmp");
+    if lstat_in_rootfs(root, "tmp").is_none() && std::fs::create_dir(&tmp_dir).is_ok() {
+        let _ = std::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o1777));
+    }
+    lstat_in_rootfs(root, "tmp").is_some_and(|m| m.is_dir())
 }
 
 fn lstat_in_rootfs(rootfs: &std::path::Path, relative: &str) -> Option<std::fs::Metadata> {

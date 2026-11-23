@@ -1,13 +1,11 @@
 use std::fs;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use libc;
 
 use crate::shared::*;
-
-const PIT_BIN: &str = "/tmp/pit";
 
 const TEST_BINARY: &[u8] = include_bytes!(
     "../../proot-integration-test/target/aarch64-linux-android/release/proot-integration-test"
@@ -20,49 +18,115 @@ struct TapResult {
     failures: Vec<String>,
 }
 
-fn deploy_binary(cache_dir: &str) -> Result<(), String> {
-    use std::io::Write as _;
-    use std::os::unix::io::AsRawFd;
-    let bin_path = format!("{}/pit", cache_dir);
-    let mut f = fs::File::create(&bin_path).map_err(|e| format!("create {}: {}", bin_path, e))?;
-    f.write_all(TEST_BINARY)
-        .map_err(|e| format!("write {}: {}", bin_path, e))?;
-    // Use fchmod on the open fd — more reliable than path-based chmod on Android.
-    unsafe {
-        libc::fchmod(f.as_raw_fd(), 0o755);
+fn container_path(rootfs: &str, guest: &str) -> Result<PathBuf, String> {
+    crate::oci::resolve_in_root(Path::new(rootfs), Path::new(guest), false)
+}
+
+fn deploy_binary(rootfs: &str) -> Result<String, String> {
+    if !ensure_rootfs_tmp(rootfs) {
+        return Err(format!("{}/tmp is not a directory", rootfs));
     }
-    Ok(())
+    sweep_dead_binaries(Path::new(rootfs).join("tmp"));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let guest = format!("/tmp/pit-{}-{:x}", std::process::id(), nanos);
+    deploy_binary_to(rootfs, &guest)
+}
+
+fn is_test_binary_name(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("pit-")?;
+    let (pid, hex) = rest.split_once('-')?;
+    let digits = |s: &str, ok: fn(&u8) -> bool| !s.is_empty() && s.bytes().all(|b| ok(&b));
+    if !digits(pid, u8::is_ascii_digit) {
+        return None;
+    }
+    if !digits(hex, |b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    pid.parse().ok()
+}
+
+fn sweep_dead_binaries(tmp: PathBuf) {
+    let Ok(entries) = fs::read_dir(&tmp) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(is_test_binary_name) else {
+            continue;
+        };
+        if Path::new(&format!("/proc/{}", pid)).exists() {
+            continue;
+        }
+        let path = entry.path();
+        let is_file = fs::symlink_metadata(&path)
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false);
+        if is_file {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn deploy_binary_to(rootfs: &str, guest: &str) -> Result<String, String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let path = container_path(rootfs, guest)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o755)
+        .open(&path)
+        .map_err(|e| format!("create {}: {}", path.display(), e))?;
+    let written = file
+        .write_all(TEST_BINARY)
+        .and_then(|()| file.set_permissions(fs::Permissions::from_mode(0o755)));
+    if let Err(e) = written {
+        let _ = fs::remove_file(&path);
+        return Err(format!("write {}: {}", path.display(), e));
+    }
+    Ok(guest.to_string())
+}
+
+struct Deployed<'a> {
+    rootfs: &'a str,
+    guest: String,
+}
+
+impl Drop for Deployed<'_> {
+    fn drop(&mut self) {
+        if let Ok(path) = container_path(self.rootfs, &self.guest) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn proot_process(proot: &Path, args: Vec<String>) -> Command {
+    let runtime = build_proot_runtime_env()
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    let env = crate::login::login_process_env(std::env::vars(), runtime, build_proot_child_env());
+    let mut command = Command::new(proot);
+    command.arg0("proot");
+    command.env_clear();
+    command.envs(env);
+    command.args(args);
+    command
 }
 
 fn proot_command(rootfs: &str, cmd: &str, isolated: bool) -> Command {
-    let proot = get_native_proot();
     let binds = if isolated {
         crate::shared::android_system_binds()
     } else {
         Vec::new()
     };
-    let args = build_proot_args(rootfs, isolated, false, &binds);
-    let runtime_env = build_proot_runtime_env();
-    let child_env = build_proot_child_env();
-
-    let full_args = {
-        let mut a = args;
-        a.push("/bin/sh".to_string());
-        a.push("-c".to_string());
-        a.push(cmd.to_string());
-        a
-    };
-
-    let mut command = Command::new(&proot);
-    command.arg0("proot");
-    for (k, v) in &runtime_env {
-        command.env(k, v);
-    }
-    for (k, v) in &child_env {
-        command.env(k, v);
-    }
-    command.args(&full_args);
-    command
+    let mut args = build_proot_args(rootfs, isolated, false, &binds);
+    args.extend(["/bin/sh".to_string(), "-c".to_string(), cmd.to_string()]);
+    proot_process(Path::new(&get_native_proot()), args)
 }
 
 fn run_proot_command(rootfs: &str, cmd: &str, isolated: bool) -> Result<String, String> {
@@ -198,60 +262,40 @@ fn parse_tap(tap_output: &str) -> TapResult {
 }
 
 fn run_proot_streaming(rootfs: &str, cmd: &str) -> Result<(), String> {
-    let proot = get_native_proot();
     // --link2symlink MUST remain enabled: Android's SELinux (untrusted_app domain)
     // blocks the link() syscall outright (EPERM), so every hard-link dpkg tries to
     // create fails without proot's interception.  The earlier lchown-ENOENT issue
     // was NOT caused by link2symlink itself but by L2S metadata landing in the
     // Android cache dir (a different filesystem), leaving dangling symlinks.
     // That is fixed by pre-creating .l2s inside the rootfs in install_tools().
-    let args = build_proot_args(rootfs, true, false, &[]);
-    let runtime_env = build_proot_runtime_env();
-    let child_env = build_proot_child_env();
+    let mut args = build_proot_args(rootfs, true, false, &[]);
+    args.extend(["/bin/sh".to_string(), "-c".to_string(), cmd.to_string()]);
+    stream_output(proot_process(Path::new(&get_native_proot()), args))
+}
 
-    let full_args = {
-        let mut a = args;
-        a.push("/bin/sh".to_string());
-        a.push("-c".to_string());
-        a.push(cmd.to_string());
-        a
-    };
-
-    let mut child = Command::new(&proot);
-    child.arg0("proot");
-    for (k, v) in &runtime_env {
-        child.env(k, v);
-    }
-    for (k, v) in &child_env {
-        child.env(k, v);
-    }
-    let mut child = child
-        .args(&full_args)
+fn stream_output(mut command: Command) -> Result<(), String> {
+    use std::io::{BufRead, BufReader};
+    let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("proot spawn: {}", e))?;
 
-    use std::io::{BufRead, BufReader};
     let stdout = child.stdout.take().ok_or("no stdout")?;
     let stderr = child.stderr.take().ok_or("no stderr")?;
 
-    let stdout_reader = BufReader::new(stdout);
-    let stderr_reader = BufReader::new(stderr);
-
-    for line in stdout_reader.lines() {
-        let line = line.unwrap_or_default();
-        if !line.is_empty() {
-            println!("  {}", line);
+    fn print_lines(reader: impl std::io::Read) {
+        for line in BufReader::new(reader).lines() {
+            let line = line.unwrap_or_default();
+            if !line.is_empty() {
+                println!("  {}", line);
+            }
         }
     }
 
-    for line in stderr_reader.lines() {
-        let line = line.unwrap_or_default();
-        if !line.is_empty() {
-            println!("  {}", line);
-        }
-    }
+    let stderr_reader = std::thread::spawn(move || print_lines(stderr));
+    print_lines(stdout);
+    let _ = stderr_reader.join();
 
     let status = child.wait().map_err(|e| format!("proot wait: {}", e))?;
     if !status.success() {
@@ -345,6 +389,7 @@ fn rootfs_alias(dir: &Path, distro: &str, rootfs: &str) -> Result<String, String
 
 fn run_test_binary(
     rootfs: &str,
+    bin: &str,
     suite: &str,
     alias_dir: &Path,
     distro: &str,
@@ -352,10 +397,12 @@ fn run_test_binary(
     msg_status(&format!("Running test suite: {}...", suite));
 
     let (name, isolated) = binary_suite(suite);
-    let cmd = format!("{} {} 2>&1", PIT_BIN, name);
+    let cmd = format!("{} {} 2>&1", bin, name);
     let output = if isolated {
         let alias = rootfs_alias(alias_dir, distro, rootfs)?;
-        run_proot_command(&alias, &cmd, true)?
+        let output = run_proot_command(&alias, &cmd, true);
+        let _ = fs::remove_file(&alias);
+        output?
     } else {
         run_proot_command(rootfs, &cmd, false)?
     };
@@ -436,7 +483,10 @@ pub fn command_test(distro: &str, suite: Option<&str>, verbose: bool) -> Result<
         .unwrap_or_else(|_| format!("{}/tmp", get_prefix()));
 
     msg_status("Deploying test binary...");
-    deploy_binary(&cache_dir)?;
+    let deployed = Deployed {
+        rootfs: &rootfs,
+        guest: deploy_binary(&rootfs)?,
+    };
 
     let mut total_passed = 0;
     let mut total_failed = 0;
@@ -452,7 +502,13 @@ pub fn command_test(distro: &str, suite: Option<&str>, verbose: bool) -> Result<
             println!();
             continue;
         }
-        match run_test_binary(&rootfs, suite_name, Path::new(&cache_dir), distro) {
+        match run_test_binary(
+            &rootfs,
+            &deployed.guest,
+            suite_name,
+            Path::new(&cache_dir),
+            distro,
+        ) {
             Ok(result) => {
                 total_passed += result.passed;
                 total_failed += result.failed;
@@ -610,21 +666,226 @@ mod tests {
         let _ = fs::remove_dir_all(tmp_dir);
     }
 
-    #[test]
-    fn deploy_binary_writes_executable_file() {
-        let tmp_dir = unique_temp_dir("pr-cli-cmd-test-deploy");
-        fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+    fn container(prefix: &Path, distro: &str) -> PathBuf {
+        let rootfs = prefix.join("var/lib/pr/installed-rootfs").join(distro);
+        fs::create_dir_all(rootfs.join("tmp")).expect("create rootfs tmp");
+        fs::create_dir_all(rootfs.join("usr/bin")).expect("create rootfs bin");
+        fs::write(rootfs.join("usr/bin/rustc"), b"").expect("write rustc");
+        rootfs
+    }
 
-        deploy_binary(tmp_dir.to_str().expect("tmp path")).expect("deploy test binary");
-        let deployed = tmp_dir.join("pit");
-        assert!(deployed.exists());
+    fn age(dir: &Path) {
+        let old = UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        fs::File::open(dir)
+            .and_then(|f| f.set_modified(old))
+            .expect("set mtime");
+    }
+
+    fn untouched(dir: &Path) -> bool {
+        let mtime = fs::metadata(dir).expect("stat").modified().expect("mtime");
+        mtime == UNIX_EPOCH + std::time::Duration::from_secs(1_000_000)
+    }
+
+    fn entries(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn deploy_binary_never_writes_through_a_symlink() {
+        let tmp_dir = unique_temp_dir("pr-cli-cmd-test-deploy-symlink");
+        let rootfs = tmp_dir.join("rootfs");
+        fs::create_dir_all(rootfs.join("tmp")).expect("create rootfs tmp");
+        let victim = tmp_dir.join("victim");
+        fs::write(&victim, b"keep").expect("write victim");
+        let planted = rootfs.join("tmp/pit-planted");
+        std::os::unix::fs::symlink(&victim, &planted).expect("plant symlink");
+
+        let result = deploy_binary_to(rootfs.to_str().expect("rootfs path"), "/tmp/pit-planted");
+
+        assert!(result.is_err(), "{:?}", result);
+        assert_eq!(fs::read(&victim).expect("read victim"), b"keep");
+        assert_eq!(fs::read_link(&planted).expect("still a symlink"), victim);
+        let _ = fs::remove_dir_all(tmp_dir);
+    }
+
+    #[test]
+    fn deploy_binary_writes_inside_the_container_and_test_removes_it() {
+        let _guard = env_lock().lock().expect("lock env");
+        let tmp_dir = unique_temp_dir("pr-cli-cmd-test-deploy");
+        let prefix = tmp_dir.join("usr");
+        let cache = tmp_dir.join("cache");
+        fs::create_dir_all(&cache).expect("create cache");
+        let rootfs = container(&prefix, "box");
+
+        let guest = deploy_binary(rootfs.to_str().expect("rootfs path")).expect("deploy");
+        assert!(
+            guest.starts_with(&format!("/tmp/pit-{}-", std::process::id())),
+            "{}",
+            guest
+        );
+        let deployed = rootfs.join(guest.trim_start_matches('/'));
+        assert_eq!(fs::read(&deployed).expect("read binary"), TEST_BINARY);
         let mode = fs::metadata(&deployed)
             .expect("metadata")
             .permissions()
             .mode();
-        assert_ne!(mode & 0o111, 0);
+        assert_eq!(mode & 0o777, 0o755);
+        fs::remove_file(&deployed).expect("remove binary");
 
+        age(&rootfs.join("tmp"));
+        age(&cache);
+        let saved_tmp = std::env::var_os("PROOT_TMP_DIR");
+        std::env::set_var("APP_PREFIX", &prefix);
+        std::env::set_var("PROOT_TMP_DIR", &cache);
+        let result = command_test("box", None, false);
+        std::env::remove_var("APP_PREFIX");
+        match saved_tmp {
+            Some(v) => std::env::set_var("PROOT_TMP_DIR", v),
+            None => std::env::remove_var("PROOT_TMP_DIR"),
+        }
+
+        assert_eq!(result, Err("tests failed".to_string()));
+        assert!(
+            !untouched(&rootfs.join("tmp")),
+            "the binary was never deployed"
+        );
+        assert_eq!(entries(&rootfs.join("tmp")), Vec::<String>::new());
+        assert!(!untouched(&cache), "the isolated pass made no alias");
+        assert_eq!(entries(&cache), Vec::<String>::new());
         let _ = fs::remove_dir_all(tmp_dir);
+    }
+
+    #[test]
+    fn deploy_binary_creates_tmp_in_a_container_never_started() {
+        let tmp_dir = unique_temp_dir("pr-cli-cmd-test-deploy-no-tmp");
+        let rootfs = tmp_dir.join("rootfs");
+        fs::create_dir_all(&rootfs).expect("create rootfs");
+
+        let guest = deploy_binary(rootfs.to_str().expect("rootfs path")).expect("deploy");
+
+        let tmp = fs::symlink_metadata(rootfs.join("tmp")).expect("stat tmp");
+        assert!(tmp.is_dir());
+        assert_eq!(tmp.permissions().mode() & 0o7777, 0o1777);
+        assert!(rootfs.join(guest.trim_start_matches('/')).is_file());
+        let _ = fs::remove_dir_all(tmp_dir);
+    }
+
+    #[test]
+    fn deploy_binary_refuses_a_symlinked_tmp() {
+        let tmp_dir = unique_temp_dir("pr-cli-cmd-test-deploy-tmp-link");
+        let rootfs = tmp_dir.join("rootfs");
+        fs::create_dir_all(rootfs.join("var/tmp")).expect("create var/tmp");
+        std::os::unix::fs::symlink("/var/tmp", rootfs.join("tmp")).expect("link tmp");
+
+        let result = deploy_binary(rootfs.to_str().expect("rootfs path"));
+
+        assert!(result.is_err(), "{:?}", result);
+        assert_eq!(entries(&rootfs.join("var/tmp")), Vec::<String>::new());
+        let _ = fs::remove_dir_all(tmp_dir);
+    }
+
+    fn dead_pid() -> u32 {
+        (1..4_000_000u32)
+            .rev()
+            .find(|n| !Path::new(&format!("/proc/{}", n)).exists())
+            .expect("a pid that is not alive")
+    }
+
+    #[test]
+    fn deploy_removes_a_binary_left_by_a_dead_test() {
+        let tmp_dir = unique_temp_dir("pr-cli-cmd-test-sweep");
+        let rootfs = tmp_dir.join("rootfs");
+        fs::create_dir_all(rootfs.join("tmp")).expect("create rootfs tmp");
+        let stale = rootfs.join(format!("tmp/pit-{}-ab12", dead_pid()));
+        fs::write(&stale, b"old").expect("plant stale binary");
+
+        let guest = deploy_binary(rootfs.to_str().expect("rootfs path")).expect("deploy");
+
+        assert!(fs::symlink_metadata(&stale).is_err(), "stale binary left");
+        assert!(rootfs.join(guest.trim_start_matches('/')).is_file());
+        let _ = fs::remove_dir_all(tmp_dir);
+    }
+
+    #[test]
+    fn deploy_keeps_files_it_does_not_own() {
+        let tmp_dir = unique_temp_dir("pr-cli-cmd-test-sweep-keep");
+        let rootfs = tmp_dir.join("rootfs");
+        let tmp = rootfs.join("tmp");
+        fs::create_dir_all(&tmp).expect("create rootfs tmp");
+        let dead = dead_pid();
+        let live = tmp.join(format!("pit-{}-ab12", std::process::id()));
+        let git_home = tmp.join("pit-git-home-1");
+        let odd = tmp.join("pit-12-xyz");
+        let upper = tmp.join(format!("pit-{}-AB", dead));
+        let dir = tmp.join(format!("pit-{}-cd", dead));
+        for file in [&live, &git_home, &odd, &upper] {
+            fs::write(file, b"keep").expect("plant file");
+        }
+        fs::create_dir(&dir).expect("plant dir");
+        let victim = tmp_dir.join("victim");
+        fs::write(&victim, b"keep").expect("write victim");
+        let link = tmp.join(format!("pit-{}-ab", dead));
+        std::os::unix::fs::symlink(&victim, &link).expect("plant symlink");
+
+        deploy_binary(rootfs.to_str().expect("rootfs path")).expect("deploy");
+
+        for kept in [&live, &git_home, &odd, &upper, &dir] {
+            assert!(fs::symlink_metadata(kept).is_ok(), "{}", kept.display());
+        }
+        assert_eq!(fs::read_link(&link).expect("still a symlink"), victim);
+        assert_eq!(fs::read(&victim).expect("read victim"), b"keep");
+        let _ = fs::remove_dir_all(tmp_dir);
+    }
+
+    #[test]
+    fn deploy_binary_picks_a_new_name_each_time() {
+        let tmp_dir = unique_temp_dir("pr-cli-cmd-test-deploy-names");
+        let rootfs = tmp_dir.join("rootfs");
+        fs::create_dir_all(rootfs.join("tmp")).expect("create rootfs tmp");
+        let rootfs = rootfs.to_str().expect("rootfs path");
+
+        let first = deploy_binary(rootfs);
+        let second = deploy_binary(rootfs);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let (first, second) = (first.expect("first"), second.expect("second"));
+        assert_ne!(first, second);
+        let prefix = format!("/tmp/pit-{}-", std::process::id());
+        assert!(first.starts_with(&prefix), "{}", first);
+        assert!(second.starts_with(&prefix), "{}", second);
+    }
+
+    #[test]
+    fn test_processes_start_from_a_clean_environment() {
+        let _guard = env_lock().lock().expect("lock env");
+        std::env::set_var("PR_CLI_TEST_LEAK", "leaked");
+        let output = proot_process(Path::new("/usr/bin/env"), Vec::new()).output();
+        std::env::remove_var("PR_CLI_TEST_LEAK");
+        let printed = String::from_utf8_lossy(&output.expect("run env").stdout).into_owned();
+        let lines: Vec<&str> = printed.lines().collect();
+        assert!(!printed.contains("PR_CLI_TEST_LEAK"), "{}", printed);
+        assert!(lines.contains(&"PROOT_NO_SECCOMP=1"), "{}", printed);
+        assert!(lines.contains(&"HOME=/root"), "{}", printed);
+    }
+
+    #[test]
+    fn streaming_reads_stderr_while_stdout_is_open() {
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "yes 0123456789abcdef0123456789abcdef | head -c 204800 >&2; echo done",
+        ]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(stream_output(command));
+        });
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("streaming blocked on a full stderr pipe");
+        assert_eq!(result, Ok(()));
     }
 
     #[test]
@@ -666,15 +927,6 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(tmp_dir);
-    }
-
-    #[test]
-    fn deploy_binary_fails_when_cache_dir_is_missing() {
-        let tmp_dir = unique_temp_dir("pr-cli-cmd-test-deploy-missing");
-        let missing_dir = tmp_dir.join("no-such-dir");
-        let err = deploy_binary(missing_dir.to_str().expect("missing path"))
-            .expect_err("deploy should fail for missing parent dir");
-        assert!(err.contains("create"));
     }
 
     #[test]

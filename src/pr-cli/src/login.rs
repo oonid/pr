@@ -167,7 +167,7 @@ fn guest_command(extra_args: &[String]) -> Vec<String> {
     cmd_args
 }
 
-fn login_process_env(
+pub(crate) fn login_process_env(
     inherited: impl Iterator<Item = (String, String)>,
     runtime: Vec<(String, String)>,
     guest: Vec<(String, String)>,
