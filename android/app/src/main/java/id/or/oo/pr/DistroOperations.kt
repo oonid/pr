@@ -164,8 +164,10 @@ class DistroOperations(
         fun isValidOverrideAlias(alias: String): Boolean {
             if (alias.isEmpty() || alias.endsWith(".sh")) return false
             if (alias.contains('/') || alias.contains('\\') || alias.contains("..")) return false
-            if (!alias.first().isLetterOrDigit()) return false
-            return alias.all { it.isLetterOrDigit() || it == '_' || it == '.' || it == '+' || it == '-' }
+            if (!alias.first().isAsciiLetterOrDigit()) return false
+            return alias.all { it.isAsciiLetterOrDigit() || it == '_' || it == '.' || it == '+' || it == '-' }
         }
+
+        private fun Char.isAsciiLetterOrDigit(): Boolean = this in 'a'..'z' || this in 'A'..'Z' || this in '0'..'9'
     }
 }

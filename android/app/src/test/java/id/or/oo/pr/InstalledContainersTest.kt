@@ -33,6 +33,31 @@ class InstalledContainersTest {
     }
 
     @Test
+    fun aNameEndingInShIsInstalledBecausePrCliAcceptsItForExistingContainers() {
+        dir("var/lib/pr/containers/x.sh/rootfs")
+        val containers = InstalledContainers(prefix.root)
+
+        assertEquals(setOf("x.sh"), containers.aliases())
+        assertTrue(containers.contains("x.sh"))
+    }
+
+    @Test
+    fun namesPrCliRefusesAreNotListed() {
+        dir("var/lib/pr/containers/alpine/rootfs")
+        dir("var/lib/pr/containers/débian/rootfs")
+        dir("var/lib/pr/containers/.stray/rootfs")
+        dir("var/lib/pr/installed-rootfs/a b")
+        File(prefix.root, "var/lib/pr/containers/.débian.pr-cli-installing").writeText("")
+        val containers = InstalledContainers(prefix.root)
+
+        assertEquals(emptySet<String>(), containers.unfinished())
+        assertEquals(setOf("alpine"), containers.aliases())
+        assertFalse(containers.contains("débian"))
+        assertFalse(containers.contains(".stray"))
+        assertFalse(containers.contains("a b"))
+    }
+
+    @Test
     fun aContainerWhoseInstallDidNotFinishIsNotInstalledButUnfinished() {
         dir("var/lib/pr/installed-rootfs/debian")
         File(prefix.root, "var/lib/pr/installed-rootfs/.debian.pr-cli-installing").writeText("")
