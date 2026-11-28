@@ -17,6 +17,15 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
+enum class EndState { Completed, Failed, Cancelled }
+
+fun DistroOperations.Operation.endState(): EndState? = when {
+    running -> null
+    cancelled -> EndState.Cancelled
+    failed -> EndState.Failed
+    else -> EndState.Completed
+}
+
 class DistroOperations(
     private val command: DistroCommand,
     private val sessions: SessionManager,
@@ -37,6 +46,7 @@ class DistroOperations(
         val custom: Boolean = false,
         val exitCode: Int? = null,
         val cancelled: Boolean = false,
+        val failed: Boolean = false,
     )
 
     private val lock = Any()
@@ -59,7 +69,7 @@ class DistroOperations(
                 "ERROR: Invalid alias '$override'.",
                 "Alias must start with an alphanumeric character and use only [A-Za-z0-9_.+-].",
             )
-            return post(Operation(Kind.Install, override, ref, lines, running = false, custom = true))
+            return post(Operation(Kind.Install, override, ref, lines, running = false, custom = true, failed = true))
         }
         val args = listOf("install", ref) + if (override.isEmpty()) emptyList() else listOf("--override-alias", override)
         return start(Operation(Kind.Install, override, ref, emptyList(), true, custom = true)) {
@@ -74,6 +84,7 @@ class DistroOperations(
                 sessions.end(alias)
                 val stopped = withTimeoutOrNull(endTimeoutMs) { sessions.running.first { alias !in it } }
                 if (stopped == null) {
+                    _operation.update { it?.copy(failed = true) }
                     append("Couldn't stop the $displayName session; removal cancelled.")
                     return@start
                 }
@@ -120,6 +131,7 @@ class DistroOperations(
                 lines = if (cancelled) it.lines + "Cancelled." else it.lines,
                 running = false,
                 cancelled = cancelled,
+                failed = it.failed && !cancelled,
             )
         }
         ended?.let(sessions::endTask)
@@ -154,12 +166,13 @@ class DistroOperations(
     private suspend fun execute(args: List<String>) {
         try {
             val code = command.run(args, ::append)
-            _operation.update { it?.copy(exitCode = code) }
+            _operation.update { it?.copy(exitCode = code, failed = code != 0) }
             append(if (code != 0) "Exit code: $code" else "Done.")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
+            _operation.update { it?.copy(failed = true) }
             append("ERROR: ${e.message}")
         }
     }

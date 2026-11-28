@@ -215,7 +215,7 @@ fun DistroListScreen(app: App) {
                     operationLabel = current.kind.label,
                     distroName = current.displayName,
                     isRunning = current.running,
-                    isCancelled = current.cancelled,
+                    endState = current.endState(),
                     outputLines = current.lines,
                     onClose = ::dismissOutput,
                     onCancel = app.operations::cancel,
@@ -488,7 +488,7 @@ fun OutputConsoleContent(
     operationLabel: String,
     distroName: String,
     isRunning: Boolean,
-    isCancelled: Boolean,
+    endState: EndState?,
     outputLines: List<String>,
     onClose: () -> Unit,
     onCancel: () -> Unit,
@@ -525,11 +525,15 @@ fun OutputConsoleContent(
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Medium
                 )
-                if (!isRunning) {
+                if (!isRunning && endState != null) {
                     Text(
-                        if (isCancelled) "Cancelled" else "Completed",
+                        endState.name,
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary
+                        color = if (endState == EndState.Failed) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        }
                     )
                 }
             }
