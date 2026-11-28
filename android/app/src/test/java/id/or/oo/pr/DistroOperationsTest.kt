@@ -600,11 +600,11 @@ class DistroOperationsTest {
     }
 
     @Test
-    fun overrideAliasRulesAreUnchanged() {
+    fun aliasRulesMatchPrCli() {
         listOf("debian-custom", "a", "Alpine_3.20+x", "9lives").forEach {
             assertTrue(it, DistroOperations.isValidOverrideAlias(it))
         }
-        listOf("", "-x", ".x", "a/b", "a\\b", "a..b", "setup.sh", "a b", "a:b").forEach {
+        listOf("", "-x", ".x", "a/b", "a\\b", "a..b", "setup.sh", "a b", "a:b", "débian", "ub\u0661", "ｆｕｌｌ", "Ålpine").forEach {
             assertFalse(it, DistroOperations.isValidOverrideAlias(it))
         }
     }
