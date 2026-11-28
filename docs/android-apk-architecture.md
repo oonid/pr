@@ -28,6 +28,8 @@ android/                                    # Android project root
 │       │   │   ├── InstalledContainers.kt  # Which aliases are installed (OCI rootfs or legacy dir, without an install marker; names pr-cli refuses are skipped)
 │       │   │   ├── DistroOperations.kt     # App-scoped install/remove/test runner
 │       │   │   ├── RemovePrompt.kt         # Title and text of the Remove confirmation dialog
+│       │   │   ├── TerminalKeys.kt         # One-shot Ctrl and Alt (StickyModifiers), the row's keys and their Android key codes (RowKey), press, clipText and pasteClip
+│       │   │   ├── KeyRow.kt               # Compose key row under the terminal: Esc, Tab, Ctrl, Alt and the arrows
 │       │   │   ├── TerminalStart.kt        # Whether a restored terminal opens its session or shows the ended banner
 │       │   │   └── TerminalActivity.kt     # Compose: a view onto a ManagedSession
 │       │   └── res/                        # Theme, icons (ic_notification), strings
@@ -289,7 +291,7 @@ through `DistroOperations` (see "Session lifetime and Back").
 
 Commit: `f2eb29d`
 
-Full terminal emulator using ConnectBot's termlib (115 lines):
+Full terminal emulator using ConnectBot's termlib:
 
 - Creates `TerminalEmulator` via `TerminalEmulatorFactory.create()` with:
   - 24 rows x 80 cols initial size
@@ -301,7 +303,13 @@ Full terminal emulator using ConnectBot's termlib (115 lines):
   - Reads 8KB chunks from PTY master fd in a loop
   - Feeds data to `emulator.writeInput(buf, 0, n)`
   - Exits on EOF or error
-- Renders using termlib's `Terminal()` composable with `keyboardEnabled=true`, `Modifier.systemBarsPadding()` so the first rows are not hidden behind the camera notch and status bar, and `imePadding()` so the soft keyboard shrinks the terminal instead of covering its last rows (at targetSdk 35 the window is edge to edge and `adjustResize` no longer resizes it)
+- Renders using termlib's `Terminal()` composable with `keyboardEnabled=true`, inside a column that holds the terminal and, under it, the key row. The column, not `Terminal()`, carries the insets: `Modifier.systemBarsPadding()` so the first rows are not hidden behind the camera notch and status bar, and `imePadding()` so the soft keyboard shrinks the terminal instead of covering its last rows (at targetSdk 35 the window is edge to edge and `adjustResize` no longer resizes it)
+- Key row (`KeyRow.kt`, `TerminalKeys.kt`): Esc, Tab, Ctrl, Alt, ←, ↓, ↑, → under the terminal, because a stock soft keyboard has none of them. The row sits on top of the soft keyboard, or above the navigation bar when the keyboard is hidden, and the terminal resizes above it. The "Session ended" banner is drawn inside the terminal's box, so it shows just above the row, inside the padded column and clear of the keyboard and navigation bar
+  - Esc, Tab and the arrows go through termlib's own key handling: each tap sends a key down and a key up (`KEYCODE_ESCAPE`, `KEYCODE_TAB`, `KEYCODE_DPAD_*`, no meta state) to termlib's input view, the window's one text editor, with `dispatchKeyEvent`. termlib queues the key off the main thread, adds the armed Ctrl or Alt, clears them, and scrolls a scrolled-back view to the bottom, as it does for a hardware key
+  - Ctrl and Alt are one-shot: a tap arms the modifier, a second tap cancels it, and it clears after the next key from the row, the soft keyboard or a hardware keyboard. `StickyModifiers` is passed to `Terminal()` as its `modifierManager`. Arrow keys sent while Ctrl or Alt is armed carry that modifier (Ctrl then ↑ sends Ctrl+Up)
+  - While text is selected on screen, termlib consumes Enter, Esc and the arrows, from the row too: the arrows move the selection and Esc clears it. It does not clear an armed Ctrl or Alt then, so the modifier stays armed until the next key that reaches the shell
+  - The keys have the Button role and a description each; Ctrl and Alt also expose whether they are armed
+- Paste: the terminal's selection menu has Paste (`onPasteRequest`). It pastes only plain text: when the clip's description has a `text/*` type, it takes the first item's text and sends it as bracketed paste (`clipText`, `pasteClip`), then clears an armed Ctrl or Alt. A clip without text, such as an image or a link copied as a URI, pastes nothing
 - Lifecycle: since background sessions, the PTY, emulator and reader thread live in
   `ManagedSession`; `onDestroy()` detaches from the session and never ends it (see "Session
   lifetime and Back")
@@ -421,8 +429,8 @@ termlib was chosen over Termux's terminal view or Rin's Rust engine because:
 ### Why a PTY JNI shim instead of ProcessBuilder?
 
 `ProcessBuilder` on Android provides raw I/O streams, not a PTY. proot spawns interactive shells that require:
-- Tab completion, arrow keys, color escape sequences
-- Ctrl+C (SIGINT), Ctrl+Z (SIGTSTP)
+- Tab completion, arrow keys, color escape sequences (a stock soft keyboard has none of Tab, Esc, Ctrl or the arrows; the terminal's key row sends them)
+- Ctrl+C (SIGINT), Ctrl+Z (SIGTSTP) (Ctrl on the key row, then the letter)
 - Terminal resize via `ioctl(TIOCSWINSZ)`
 - Real-time character-by-character output
 

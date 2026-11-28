@@ -38,4 +38,4 @@ Historical: what was found or done at the time, kept for the reasoning. Each sta
 | [standalone-proot-distro.md](standalone-proot-distro.md) | Phase 2: the proot-distro shell script, since replaced by pr-cli. |
 | [rust-port-pr-cli.md](rust-port-pr-cli.md) | The exploration that led to writing pr-cli in Rust. |
 | [porting-exploration.md](porting-exploration.md) | The first exploration of porting proot-distro to Android. |
-| [plans/](plans/) | Implementation plans for background sessions, their follow-ups and `:session-core`. |
+| [plans/](plans/) | Implementation plans, one per change: background sessions and their follow-ups, `:session-core`, PTY fd closing, installs from the image field, the link2symlink store, proot syscall handling, app behaviour, per-container `/tmp` and Test, and the terminal key row. |
