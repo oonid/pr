@@ -25,8 +25,10 @@ android/                                    # Android project root
 │       │   │   ├── MainActivity.kt         # Compose: container list, output sheet of DistroOperations
 │       │   │   ├── SessionBanners.kt       # Keep CPU awake switch; battery, notifications-off and background-error (Retry) banners
 │       │   │   ├── NotificationAccess.kt   # When the notifications banner shows, and whether Allow asks again or opens settings
-│       │   │   ├── InstalledContainers.kt  # Which aliases are installed (OCI rootfs or legacy dir, without an install marker)
+│       │   │   ├── InstalledContainers.kt  # Which aliases are installed (OCI rootfs or legacy dir, without an install marker; names pr-cli refuses are skipped)
 │       │   │   ├── DistroOperations.kt     # App-scoped install/remove/test runner
+│       │   │   ├── RemovePrompt.kt         # Title and text of the Remove confirmation dialog
+│       │   │   ├── TerminalStart.kt        # Whether a restored terminal opens its session or shows the ended banner
 │       │   │   └── TerminalActivity.kt     # Compose: a view onto a ManagedSession
 │       │   └── res/                        # Theme, icons (ic_notification), strings
 │       └── test/                           # JVM unit tests (:app:testDebugUnitTest)
@@ -466,6 +468,19 @@ container whose session runs shows "Stopping the <name> session…", ends the se
 to 20 s for it; if it still runs, removal is cancelled with "Couldn't stop the <name> session;
 removal cancelled." The list refreshes when an operation finishes.
 
+Both Remove entries (the ⋮ menu item and the Incomplete row's button) ask first. The dialog is
+titled "Remove <name>?" and says "This deletes the container and everything in it."; when a
+session of that container runs it adds " Its running session will be ended first." The list is
+keyed by alias, so a row keeps its state when the list reorders.
+
+The output sheet ends in one of three states. Completed: `pr-cli` exited 0. Failed (header in the
+error colour): `pr-cli` exited non-zero (a Test with failures included), the command could not
+run, a custom install's alias was invalid (the app checks it with `pr-cli`'s alias rule before
+running anything: ASCII letters, digits and `_ . + -`, starting with a letter or digit, no `..`,
+no `/` or `\`, no `.sh` suffix), or Remove gave up because the session did not stop. Cancelled:
+the user cancelled. A cancel wins over a failure it causes, and a cleanup that fails after a
+cancel leaves the sheet Cancelled.
+
 Each operation holds a task in `SessionManager` (`beginTask`, `endTask`) for as long as it runs. A
 task starts `SessionService` like a session does, so the process keeps running in the foreground
 with the screen off or the app in the background. While a task runs the service holds a partial
@@ -482,13 +497,16 @@ Remove's wait for a session, Cancel stops the wait and nothing is removed; the s
 continues. `pr-cli` creates the container directory first and has no SIGTERM handler, so a
 cancelled install whose alias is known (every catalog install; a custom install with an alias),
 whose container did not exist before the install started and exists after `pr-cli` stops runs
-`pr-cli remove <alias>` in the same operation before "Cancelled.". If `pr-cli` had already exited
-when Cancel arrived, its result stands and nothing is removed. A custom install without an alias
-is not cleaned up: remove its partial container before installing it again. A custom install
-with a plugin name (not an OCI image) and an alias writes `etc/pr/<alias>.override.sh` before
-its rootfs, so a cancel in between can leave only that file, which `pr-cli remove` does not
-delete and which blocks a later install of that alias ("already exists"); catalog and other OCI
-installs never take that path. A cancel during `pr-cli remove` may leave a half-removed
+`pr-cli remove <alias>` in the same operation before "Cancelled.". A custom install without an
+alias does not know the name `pr-cli` derives from the image, so the app lists the unfinished
+names (see "Unfinished installs") before the run and after `pr-cli` stops, and removes each name
+that is new. A container that was already Incomplete or installed before the run is never
+touched. If `pr-cli` had already exited when Cancel arrived, its result stands and nothing is
+removed. A custom install with a plugin name (not an OCI image) and an alias writes
+`etc/pr/<alias>.override.sh` before its rootfs, so a cancel in between can leave only that file,
+which `pr-cli remove` does not delete and which blocks a later install of that alias ("already
+exists"); catalog and other OCI installs never take that path. A cancel during `pr-cli remove`
+may leave a half-removed
 container: run Remove again. A cancel or a network drop during a layer download leaves at most
 `var/lib/pr/dlcache/sha256_<digest>.partial`, which the next download overwrites: `pr-cli`
 renames a layer to its cache name only once its sha256 matches the digest, and hashes a cached
@@ -542,7 +560,7 @@ Code checking for distro existence (`InstalledContainers` in the app) must check
 - `remove` takes the lock before it deletes anything, also for a container that is installed, and removes the file only once the directory is gone. A killed or cancelled remove leaves the name interrupted, and running `remove` again finishes it.
 - `restore` takes the lock of every container in the archive before it moves any of them, and releases each one once its container is in place. It deletes the containers it replaced only after that, so a kill during the slow delete leaves no marker. It also clears a marker left by a killed install.
 
-`InstalledContainers` skips a name with the file and reports it through `unfinished()`; the list shows such a name as "Incomplete" with a Remove button. `DistroOperations` removes a cancelled install only when its marker exists (`isUnfinished`). A cancelled install always leaves the file behind, and a cancel that lands after the install finished leaves the container alone. Another app that checks for installed containers itself should skip names with the file too. Containers installed before the marker existed have no file and count as installed.
+`InstalledContainers` skips a name with the file and reports it through `unfinished()`; the list shows such a name as "Incomplete" with a Remove button. The installed list, `contains()` and `unfinished()` accept only the names `pr-cli` accepts (`is_valid_container_name`: ASCII letters, digits and `_ . + -`, starting with a letter or digit, no `..`; a `.sh` suffix is allowed), so a name `pr-cli` refuses is not listed. `DistroOperations` removes a cancelled install with an alias only when its marker exists (`isUnfinished`), and one without an alias only for the names that became unfinished during the run. A cancelled install always leaves the file behind, and a cancel that lands after the install finished leaves the container alone. Another app that checks for installed containers itself should skip names with the file too. Containers installed before the marker existed have no file and count as installed.
 
 #### Image references and digests
 

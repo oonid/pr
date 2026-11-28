@@ -1,6 +1,6 @@
 # Design Spec: Background Sessions
 
-> Design spec as of 2026-10-17. It is not kept up to date: since then install, remove and test also run under the service as tasks with a wake lock and a Cancel action, a cancelled install is cleaned up when its install marker remains, the notifications-off and background-error banners have Allow and Retry, and the session classes live in `:session-core`. docs/android-apk-architecture.md ("Session lifetime and Back") and the code are authoritative.
+> Design spec as of 2026-10-17. It is not kept up to date: since then install, remove and test also run under the service as tasks with a wake lock and a Cancel action, a cancelled install is cleaned up when its install marker remains, the notifications-off and background-error banners have Allow and Retry, the session classes live in `:session-core`, a cancelled custom install without an alias is cleaned up, the output sheet's header reads Completed, Failed or Cancelled, and Remove asks for confirmation. docs/android-apk-architecture.md ("Session lifetime and Back") and the code are authoritative.
 
 **Date:** 2026-10-17
 **Topic:** Keep terminal sessions running after leaving their screen

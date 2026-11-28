@@ -19,8 +19,9 @@ Android app that runs Linux distributions via [proot](https://github.com/proot-m
   - the Android 12+ phantom-process limit and the Android 13+ Task Manager "Stop" can still end sessions (see [Session lifetime and Back](docs/android-apk-architecture.md#session-lifetime-and-back))
 - Background installs: install, remove and test run under the same foreground service, holding a wake lock until they finish, with Cancel in the notification
 - Install, remove and test containers from the list, with live output
-  - Cancel stops `pr-cli` and everything it started; a cancelled install whose alias is known (every list install, and a custom install given an alias) removes its partial container, while a custom install without an alias leaves it for you to remove
-  - Remove ends the container's running session first
+  - Cancel stops `pr-cli` and everything it started; a cancelled install whose alias is known (every list install, and a custom install given an alias) removes its partial container, and a custom install without an alias removes the container it started, never one that was already there
+  - Remove asks first, then ends the container's running session
+  - the output sheet ends as Completed, Failed or Cancelled
   - an install or remove that is killed partway leaves the name marked as unfinished: the list shows it as "Incomplete" with a Remove button, and `pr-cli` will not log into it (see [Unfinished installs](docs/android-apk-architecture.md#unfinished-installs))
   - sessions and operations survive rotation and dark-mode changes
 - Full package manager support: `apk`, `apt-get`
@@ -100,7 +101,7 @@ CI checks formatting and runs clippy with warnings as errors on pr-cli and the t
 cd android && ./gradlew :session-core:testDebugUnitTest :app:testDebugUnitTest
 ```
 
-**208 tests in `:session-core`**: session lifetime (`SessionManager` with its sessions and tasks, `ManagedSession`, `ServiceState`, notifications and their actions), command sessions (`CommandSessionFactory`, `Bind`, end policy, signal wait), terminal binds, the factories' constructors as a Java host sees them, End's `/proc` scan through a fake process table (`ProotProcesses`), `PrCliCommand`, the bootstrap's links (`NativeLinks`) and `ProcessRunner`, which runs real `/bin/sh` processes and skips on hosts without `/proc`. **43 tests in `:app`**: the list's operations (`DistroOperations`, `InstalledContainers`), the notification banner's choices (`NotificationAccess`) and what a restored terminal does (`TerminalStart`). `./gradlew :proot-engine:testDebugUnitTest` runs the engine's 5 JVM tests.
+**208 tests in `:session-core`**: session lifetime (`SessionManager` with its sessions and tasks, `ManagedSession`, `ServiceState`, notifications and their actions), command sessions (`CommandSessionFactory`, `Bind`, end policy, signal wait), terminal binds, the factories' constructors as a Java host sees them, End's `/proc` scan through a fake process table (`ProotProcesses`), `PrCliCommand`, the bootstrap's links (`NativeLinks`) and `ProcessRunner`, which runs real `/bin/sh` processes and skips on hosts without `/proc`. **58 tests in `:app`**: the list's operations (`DistroOperations`, `InstalledContainers`), Remove's confirmation text (`RemovePrompt`), the notification banner's choices (`NotificationAccess`) and what a restored terminal does (`TerminalStart`). `./gradlew :proot-engine:testDebugUnitTest` runs the engine's 5 JVM tests.
 
 ### Host-side (pr-cli unit tests)
 
