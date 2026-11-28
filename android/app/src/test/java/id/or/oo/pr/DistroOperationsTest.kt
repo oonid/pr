@@ -12,6 +12,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -198,6 +200,7 @@ class DistroOperationsTest {
         assertEquals(listOf("Testing alpine:latest…", "failed to pull", "Exit code: 3"), done.lines)
         assertEquals(3, done.exitCode)
         assertEquals(listOf(listOf("test", "alpine")), command.calls)
+        assertEquals(EndState.Failed, done.endState())
     }
 
     @Test
@@ -210,6 +213,38 @@ class DistroOperationsTest {
         val done = ops.awaitFinished()
         assertEquals(listOf("Testing alpine:latest…", "ERROR: Cannot run program \"pr-cli\""), done.lines)
         assertNull(done.exitCode)
+    }
+
+    @Test
+    fun aCommandThatCannotRunEndsFailed() {
+        command.failure = IOException("Cannot run program \"pr-cli\"")
+        val ops = operations()
+
+        ops.test("alpine", "alpine:latest")
+
+        assertEquals(EndState.Failed, ops.awaitFinished().endState())
+    }
+
+    @Test
+    fun aSuccessfulRunEndsCompleted() {
+        val ops = operations()
+
+        ops.test("alpine", "alpine:latest")
+
+        assertEquals(EndState.Completed, ops.awaitFinished().endState())
+    }
+
+    @Test
+    fun aRunningOperationHasNoEndState() {
+        command.gate = CountDownLatch(1)
+        val ops = operations()
+
+        ops.test("alpine", "alpine:latest")
+
+        eventually { command.calls.isNotEmpty() }
+        assertNull(ops.operation.value!!.endState())
+        command.gate!!.countDown()
+        ops.awaitFinished()
     }
 
     @Test
@@ -311,6 +346,7 @@ class DistroOperationsTest {
             ),
             done.lines,
         )
+        assertEquals(EndState.Failed, done.endState())
         assertTrue(command.calls.isEmpty())
         assertEquals(listOf("alpine"), sessions.running.value)
         assertTrue(ops.test("alpine", "alpine:latest"))
@@ -331,6 +367,7 @@ class DistroOperationsTest {
         assertEquals(listOf("Testing alpine:latest…", "Running suite distro", "Cancelled."), done.lines)
         assertNull(done.exitCode)
         assertTrue(done.cancelled)
+        assertEquals(EndState.Cancelled, done.endState())
         assertTrue(command.sawCancellation)
         command.gate = null
         assertTrue(ops.install("ubuntu", "ubuntu:latest", "docker.io/library/ubuntu:latest"))
@@ -353,7 +390,52 @@ class DistroOperationsTest {
         assertEquals(listOf("Installing alpine:latest…", "All tests passed", "Done."), done.lines)
         assertEquals(0, done.exitCode)
         assertFalse(done.cancelled)
+        assertEquals(EndState.Completed, done.endState())
         assertEquals(1, command.calls.size)
+    }
+
+    @Test
+    fun aCancelAfterANonZeroExitStillEndsFailed() {
+        val gate = CountDownLatch(1)
+        command.uninterruptibleGate = gate
+        command.exitCode = 3
+        val ops = operations()
+        ops.test("alpine", "alpine:latest")
+        eventually { command.calls.isNotEmpty() }
+
+        ops.cancel()
+        gate.countDown()
+
+        val done = ops.awaitFinished()
+        assertEquals(3, done.exitCode)
+        assertFalse(done.cancelled)
+        assertEquals(EndState.Failed, done.endState())
+    }
+
+    @Test
+    fun aCancelThatLandsAfterTheFailureIsSetEndsCancelledNotFailed() {
+        command.failure = IOException("Cannot run program \"pr-cli\"")
+        val ops = operations()
+        scope.launch(Dispatchers.Unconfined) {
+            ops.operation.first { it?.failed == true }
+            ops.cancel()
+        }
+
+        ops.test("alpine", "alpine:latest")
+
+        val done = ops.awaitFinished()
+        assertTrue(done.cancelled)
+        assertFalse(done.failed)
+        assertEquals(EndState.Cancelled, done.endState())
+    }
+
+    @Test
+    fun aCancelledOperationThatAlsoFailedEndsCancelled() {
+        val operation = DistroOperations.Operation(
+            Kind.Test, "alpine", "alpine:latest", emptyList(), running = false, cancelled = true, failed = true,
+        )
+
+        assertEquals(EndState.Cancelled, operation.endState())
     }
 
     @Test
@@ -366,7 +448,9 @@ class DistroOperationsTest {
 
         ops.cancel()
 
-        assertEquals(listOf("Testing alpine:latest…", "Cancelled."), ops.awaitFinished().lines)
+        val done = ops.awaitFinished()
+        assertEquals(listOf("Testing alpine:latest…", "Cancelled."), done.lines)
+        assertEquals(EndState.Cancelled, done.endState())
     }
 
     @Test
@@ -387,6 +471,7 @@ class DistroOperationsTest {
             listOf("Removing alpine:latest…", "Stopping the alpine:latest session…", "Cancelled."),
             done.lines,
         )
+        assertEquals(EndState.Cancelled, done.endState())
         assertTrue(command.calls.isEmpty())
         eventually { ptys.getValue("alpine").eofSent }
         Thread.sleep(200)
@@ -421,6 +506,7 @@ class DistroOperationsTest {
         val done = ops.awaitFinished()
         assertEquals(listOf("Testing alpine:latest…", "Cancelled."), done.lines)
         assertTrue(done.cancelled)
+        assertEquals(EndState.Cancelled, done.endState())
         assertTrue(command.calls.isEmpty())
         assertTrue(ops.test("alpine", "alpine:latest"))
         held.cancel()
@@ -461,6 +547,30 @@ class DistroOperationsTest {
         assertEquals(listOf("Installing alpine:latest…", "Wiping the rootfs", "Cancelled."), done.lines)
         assertNull(done.exitCode)
         assertTrue(done.cancelled)
+    }
+
+    @Test
+    fun aCleanUpThatExitsNonZeroAfterACancelStillEndsCancelled() {
+        command.exitCode = 5
+        val ops = operations()
+
+        val done = cancelInstall(ops, { install("alpine", "alpine:latest", "docker.io/library/alpine:latest") }, "alpine")
+
+        assertEquals(listOf("remove", "alpine"), command.calls.last())
+        assertTrue(done.lines.contains("Exit code: 5"))
+        assertEquals(EndState.Cancelled, done.endState())
+    }
+
+    @Test
+    fun aCleanUpThatCannotRunAfterACancelStillEndsCancelled() {
+        command.failure = IOException("Cannot run program \"pr-cli\"")
+        val ops = operations()
+
+        val done = cancelInstall(ops, { install("alpine", "alpine:latest", "docker.io/library/alpine:latest") }, "alpine")
+
+        assertEquals(listOf("remove", "alpine"), command.calls.last())
+        assertTrue(done.lines.contains("ERROR: Cannot run program \"pr-cli\""))
+        assertEquals(EndState.Cancelled, done.endState())
     }
 
     @Test
@@ -616,6 +726,15 @@ class DistroOperationsTest {
             done.lines,
         )
         assertTrue(command.calls.isEmpty())
+    }
+
+    @Test
+    fun anInvalidAliasEndsFailed() {
+        val ops = operations()
+
+        ops.installCustom("docker.io/library/debian:stable", "../etc")
+
+        assertEquals(EndState.Failed, ops.operation.value!!.endState())
     }
 
     @Test
