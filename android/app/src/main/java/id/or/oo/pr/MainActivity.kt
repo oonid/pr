@@ -180,7 +180,7 @@ fun DistroListScreen(app: App) {
                         onInstall = { app.operations.installCustom(customImageRef, customAlias) }
                     )
                 }
-                items(distros) { distro ->
+                items(distros, key = { it.alias }) { distro ->
                     DistroCard(
                         distro = distro,
                         isLoading = busy && operation?.custom == false && operation?.alias == distro.alias,
@@ -357,6 +357,7 @@ fun DistroCard(
     onTest: () -> Unit,
 ) {
     var showMenu by remember { mutableStateOf(false) }
+    var showRemovePrompt by remember { mutableStateOf(false) }
 
     ElevatedCard(
         modifier = Modifier
@@ -442,7 +443,7 @@ fun DistroCard(
                                 },
                                 onClick = {
                                     showMenu = false
-                                    onRemove()
+                                    showRemovePrompt = true
                                 }
                             )
                         }
@@ -450,7 +451,7 @@ fun DistroCard(
                 }
             } else if (distro.isUnfinished) {
                 OutlinedButton(
-                    onClick = onRemove,
+                    onClick = { showRemovePrompt = true },
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
                 ) {
                     Icon(
@@ -476,6 +477,28 @@ fun DistroCard(
                 }
             }
         }
+    }
+
+    if (showRemovePrompt) {
+        val prompt = removePrompt(distro.displayName, isRunning)
+        AlertDialog(
+            onDismissRequest = { showRemovePrompt = false },
+            title = { Text(prompt.title) },
+            text = { Text(prompt.text) },
+            confirmButton = {
+                TextButton(onClick = {
+                    showRemovePrompt = false
+                    onRemove()
+                }) {
+                    Text("Remove", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRemovePrompt = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }
 
