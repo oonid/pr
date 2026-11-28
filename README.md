@@ -45,7 +45,7 @@ On the command line, `pr-cli install <alias>` installs the same images under the
 The project consists of three layers:
 - **Patched proot** (C) — Handles Android-specific seccomp filters, SELinux, and W^X restrictions.
 - **pr-cli** (Rust) — High-performance, zero-copy CLI that replaces the original `proot-distro.sh` bash script. Supports native OCI extraction and robust quoting: `pr-cli login <distro> -- <args>` runs one argument as a shell command and several as a program with its arguments, in a clean environment.
-- **Android APK / Library** (Kotlin + Compose) — The `:proot-engine` exposes a clean Kotlin API (`ProotHost`, `ProotLauncher`), while `:app` provides a Jetpack Compose terminal UI with soft-keyboard resize support, an app-wide session manager that keeps sessions running under a foreground service, and an app-scoped runner for install, remove and test.
+- **Android APK / Library** (Kotlin + Compose) — The `:proot-engine` exposes a clean Kotlin API (`ProotHost`, `ProotLauncher`), while `:app` provides a Jetpack Compose terminal UI with soft-keyboard resize support, a key row (Esc, Tab, one-shot Ctrl and Alt, arrows) and Paste, an app-wide session manager that keeps sessions running under a foreground service, and an app-scoped runner for install, remove and test.
 
 ### Android compatibility
 
@@ -101,7 +101,7 @@ CI checks formatting and runs clippy with warnings as errors on pr-cli and the t
 cd android && ./gradlew :session-core:testDebugUnitTest :app:testDebugUnitTest
 ```
 
-**208 tests in `:session-core`**: session lifetime (`SessionManager` with its sessions and tasks, `ManagedSession`, `ServiceState`, notifications and their actions), command sessions (`CommandSessionFactory`, `Bind`, end policy, signal wait), terminal binds, the factories' constructors as a Java host sees them, End's `/proc` scan through a fake process table (`ProotProcesses`), `PrCliCommand`, the bootstrap's links (`NativeLinks`) and `ProcessRunner`, which runs real `/bin/sh` processes and skips on hosts without `/proc`. **58 tests in `:app`**: the list's operations (`DistroOperations`, `InstalledContainers`), Remove's confirmation text (`RemovePrompt`), the notification banner's choices (`NotificationAccess`) and what a restored terminal does (`TerminalStart`). `./gradlew :proot-engine:testDebugUnitTest` runs the engine's 5 JVM tests.
+**208 tests in `:session-core`**: session lifetime (`SessionManager` with its sessions and tasks, `ManagedSession`, `ServiceState`, notifications and their actions), command sessions (`CommandSessionFactory`, `Bind`, end policy, signal wait), terminal binds, the factories' constructors as a Java host sees them, End's `/proc` scan through a fake process table (`ProotProcesses`), `PrCliCommand`, the bootstrap's links (`NativeLinks`) and `ProcessRunner`, which runs real `/bin/sh` processes and skips on hosts without `/proc`. **72 tests in `:app`**: the list's operations (`DistroOperations`, `InstalledContainers`), Remove's confirmation text (`RemovePrompt`), the notification banner's choices (`NotificationAccess`), the key row's one-shot Ctrl and Alt, its key codes, and paste (`TerminalKeys`) and what a restored terminal does (`TerminalStart`). `./gradlew :proot-engine:testDebugUnitTest` runs the engine's 5 JVM tests.
 
 ### Host-side (pr-cli unit tests)
 
