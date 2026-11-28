@@ -1,6 +1,7 @@
 package id.or.oo.pr
 
 import android.Manifest
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -19,17 +20,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBarsPadding
-import androidx.compose.foundation.layout.union
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
@@ -70,6 +66,7 @@ class TerminalActivity : ComponentActivity() {
     private var backPressStarted = false
     private var selectionController: SelectionController? = null
     private val showLeavePrompt = mutableStateOf(false)
+    private val stickyModifiers = StickyModifiers()
 
     private val notificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -163,31 +160,47 @@ class TerminalActivity : ComponentActivity() {
             val exit by current.exit.collectAsState()
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF1a1a2e)) {
-                    Box(modifier = Modifier.fillMaxSize()) {
-                        Terminal(
-                            terminalEmulator = current.emulator!!,
-                            modifier = Modifier.fillMaxSize().systemBarsPadding().imePadding(),
-                            initialFontSize = 12.sp,
-                            backgroundColor = Color(0xFF1a1a2e),
-                            foregroundColor = Color.White,
-                            keyboardEnabled = true,
-                            showSoftKeyboard = true,
-                            // The library moves focus to its Compose node first; re-target the IME after it.
-                            onTerminalTap = { window.decorView.post { showKeyboard() } },
-                            onSelectionControllerAvailable = { selectionController = it },
-                        )
-                        exit?.let { ended ->
-                            Text(
-                                text = "Session ended (exit ${ended.code ?: "unknown"})",
-                                color = Color.White,
-                                modifier = Modifier
-                                    .align(Alignment.BottomCenter)
-                                    .fillMaxWidth()
-                                    .background(Color(0xCC000000))
-                                    .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
-                                    .padding(12.dp),
+                    Column(modifier = Modifier.fillMaxSize().systemBarsPadding().imePadding()) {
+                        Box(modifier = Modifier.weight(1f)) {
+                            Terminal(
+                                terminalEmulator = current.emulator!!,
+                                modifier = Modifier.fillMaxSize(),
+                                initialFontSize = 12.sp,
+                                backgroundColor = Color(0xFF1a1a2e),
+                                foregroundColor = Color.White,
+                                keyboardEnabled = true,
+                                showSoftKeyboard = true,
+                                modifierManager = stickyModifiers,
+                                onPasteRequest = {
+                                    val clip = getSystemService(ClipboardManager::class.java).primaryClip
+                                    val text = if (clip != null && clip.itemCount > 0) {
+                                        val description = clip.description
+                                        clipText(
+                                            (0 until description.mimeTypeCount).map { description.getMimeType(it) },
+                                            clip.getItemAt(0).text,
+                                        )
+                                    } else {
+                                        null
+                                    }
+                                    pasteClip(text, stickyModifiers, current.emulator!!.asKeySink())
+                                },
+                                // The library moves focus to its Compose node first; re-target the IME after it.
+                                onTerminalTap = { window.decorView.post { showKeyboard() } },
+                                onSelectionControllerAvailable = { selectionController = it },
                             )
+                            exit?.let { ended ->
+                                Text(
+                                    text = "Session ended (exit ${ended.code ?: "unknown"})",
+                                    color = Color.White,
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .fillMaxWidth()
+                                        .background(Color(0xCC000000))
+                                        .padding(12.dp),
+                                )
+                            }
                         }
+                        KeyRow(stickyModifiers) { key -> press(key, stickyModifiers, ::sendKey) }
                     }
                     if (showLeavePrompt.value) {
                         LeavePrompt(
@@ -259,6 +272,12 @@ class TerminalActivity : ComponentActivity() {
         val editor = findTextEditor(window.decorView) ?: return
         editor.requestFocus()
         WindowCompat.getInsetsController(window, editor).show(WindowInsetsCompat.Type.ime())
+    }
+
+    private fun sendKey(keyCode: Int) {
+        val editor = findTextEditor(window.decorView) ?: return
+        editor.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+        editor.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
     }
 
     private fun findTextEditor(view: View): View? {
