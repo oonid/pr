@@ -66,6 +66,7 @@ class App : Application(), ProotHost, SessionHost {
             CoroutineScope(SupervisorJob() + Dispatchers.Default),
             containers::contains,
             containers::isUnfinished,
+            containers::unfinished,
         )
     }
 

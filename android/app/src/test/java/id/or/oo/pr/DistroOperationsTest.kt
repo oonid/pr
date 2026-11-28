@@ -81,7 +81,7 @@ class DistroOperationsTest {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     private fun operations(endTimeoutMs: Long = ManagedSession.END_TIMEOUT_MS) =
-        DistroOperations(command, sessions, scope, { it in installed }, { it in unfinished }, endTimeoutMs)
+        DistroOperations(command, sessions, scope, { it in installed }, { it in unfinished }, { unfinished.toSet() }, endTimeoutMs)
 
     private fun DistroOperations.awaitFinished(): DistroOperations.Operation {
         eventually { operation.value?.running == false }
@@ -412,7 +412,7 @@ class DistroOperationsTest {
     fun aCancelBeforeTheWorkStartsStillFinishes() {
         val queued = CopyOnWriteArrayList<Runnable>()
         val held = CoroutineScope(SupervisorJob() + Executor { queued += it }.asCoroutineDispatcher())
-        val ops = DistroOperations(command, sessions, held, { it in installed }, { it in unfinished })
+        val ops = DistroOperations(command, sessions, held, { it in installed }, { it in unfinished }, { unfinished.toSet() })
         ops.test("alpine", "alpine:latest")
 
         ops.cancel()
@@ -518,10 +518,36 @@ class DistroOperationsTest {
     }
 
     @Test
-    fun aCancelledCustomInstallWithoutAnAliasRemovesNothing() {
+    fun aCancelledCustomInstallWithoutAnAliasRemovesTheContainerItStarted() {
         val ops = operations()
 
         val done = cancelInstall(ops, { installCustom("docker.io/library/debian:stable", "") }, "debian")
+
+        assertEquals(
+            listOf(listOf("install", "docker.io/library/debian:stable"), listOf("remove", "debian")),
+            command.calls,
+        )
+        assertEquals("Cancelled.", done.lines.last())
+    }
+
+    @Test
+    fun aCancelledCustomInstallWithoutAnAliasLeavesOlderIncompleteContainers() {
+        unfinished += "old"
+        val ops = operations()
+
+        cancelInstall(ops, { installCustom("docker.io/library/debian:stable", "") }, "debian")
+
+        assertEquals(
+            listOf(listOf("install", "docker.io/library/debian:stable"), listOf("remove", "debian")),
+            command.calls,
+        )
+    }
+
+    @Test
+    fun aCancelledCustomInstallWithoutAnAliasThatCreatedNothingRemovesNothing() {
+        val ops = operations()
+
+        val done = cancelInstall(ops, { installCustom("docker.io/library/debian:stable", "") }, null)
 
         assertEquals(listOf(listOf("install", "docker.io/library/debian:stable")), command.calls)
         assertEquals("Cancelled.", done.lines.last())

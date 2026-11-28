@@ -23,6 +23,7 @@ class DistroOperations(
     private val scope: CoroutineScope,
     private val isInstalled: (String) -> Boolean,
     private val isUnfinished: (String) -> Boolean,
+    private val unfinishedNames: () -> Set<String>,
     private val endTimeoutMs: Long = ManagedSession.END_TIMEOUT_MS,
 ) {
     enum class Kind(val label: String) { Install("Installing"), Remove("Removing"), Test("Testing") }
@@ -126,10 +127,17 @@ class DistroOperations(
 
     private suspend fun installing(alias: String, args: List<String>) {
         val isNew = alias.isNotEmpty() && !isInstalled(alias)
+        val before = if (alias.isEmpty()) unfinishedNames() else emptySet()
         try {
             execute(args)
         } catch (e: CancellationException) {
-            if (isNew && isUnfinished(alias)) withContext(NonCancellable) { cleanUp(listOf("remove", alias)) }
+            withContext(NonCancellable) {
+                if (alias.isEmpty()) {
+                    (unfinishedNames() - before).forEach { cleanUp(listOf("remove", it)) }
+                } else if (isNew && isUnfinished(alias)) {
+                    cleanUp(listOf("remove", alias))
+                }
+            }
             throw e
         }
     }
