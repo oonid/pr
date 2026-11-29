@@ -188,6 +188,67 @@ class ManagedSessionTest {
     }
 
     @Test
+    fun endFinishesWhenProotIsGoneButTheTerminalIsHeld() {
+        pty.exitCode = 9
+        pty.terminalHeld = true
+        pty.ignoresEof = true
+        pty.ignoresKill = true
+        pty.survivors = setOf(1900)
+        val s = session()
+        s.end()
+        eventually { s.exit.value != null }
+        assertEquals(ManagedSession.Exit(9), s.exit.value)
+        assertEquals(listOf("signal", "eof", "kill", "forceKill", "killSurvivors", "close"), pty.calls)
+        assertSame(s, ended.single())
+    }
+
+    @Test
+    fun endLeavesTheSurvivorsAloneWhileProotRuns() {
+        pty.ignoresEof = true
+        pty.ignoresKill = true
+        pty.forceKillLeavesNoExitCode = true
+        pty.forceKillTakesMs = 300
+        val s = session()
+        s.end()
+        eventually { s.exit.value != null }
+        Thread.sleep(300)
+        assertFalse("killSurvivors" in pty.calls)
+        assertEquals(1, pty.calls.count { it == "close" })
+    }
+
+    @Test
+    fun theSlowestSurvivorSweepFinishesWithinTheDerivedWorstCase() {
+        pty.signalled = setOf(42)
+        pty.terminalHeld = true
+        pty.ignoresEof = true
+        pty.ignoresKill = true
+        pty.forceKillTakesMs = ProcessRunner.QUIT_WAIT_MS
+        val s = ManagedSession(
+            alias = "alpine",
+            pty = pty,
+            emulator = null,
+            output = { _, _, _ -> },
+            onEnded = { ended += it },
+            endGraceMs = 2_000,
+            signalWaitMs = 100,
+            exitCodeWaitMs = 10,
+            killExitWaitMs = 10,
+        ).also { it.start() }
+        val worst = ManagedSession.endWorstCaseMs(
+            signalWaitMs = 100,
+            endGraceMs = 2_000,
+            exitCodeWaitMs = 10,
+            killExitWaitMs = 10,
+        )
+        val started = System.nanoTime()
+        s.end()
+        eventually(timeoutMs = 15_000) { s.exit.value != null }
+        val tookMs = (System.nanoTime() - started) / 1_000_000
+        assertEquals(listOf("signal", "eof", "kill", "forceKill", "killSurvivors", "close"), pty.calls)
+        assertTrue("took $tookMs ms", tookMs >= worst - ManagedSession.SCAN_MARGIN_MS && tookMs < worst)
+    }
+
+    @Test
     fun endSendsEofAtOnceWhenNothingWasSignalled() {
         val s = session(endGraceMs = 2_000, signalWaitMs = 3_000)
         s.end()

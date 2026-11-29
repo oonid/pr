@@ -99,6 +99,10 @@ class ManagedSession(
             pty.kill()
             if (ended.await(endGraceMs, TimeUnit.MILLISECONDS)) return@thread
             pty.forceKill()
+            if (ended.await(endGraceMs, TimeUnit.MILLISECONDS)) return@thread
+            if (pty.exitCode == null) return@thread
+            pty.killSurvivors()
+            closePty()
         }
     }
 
@@ -158,15 +162,20 @@ class ManagedSession(
                 if (!awaitExitCode(killExitWaitMs)) pty.forceKill()
             }
         }
-        ptyLock.write {
-            closed = true
-            runCatching { pty.close() }
-        }
+        closePty()
         input.clear()
         input.put(STOP)
         _exit.value = Exit(pty.exitCode)
         ended.countDown()
         onEnded(this)
+    }
+
+    private fun closePty() {
+        ptyLock.write {
+            if (closed) return
+            closed = true
+            runCatching { pty.close() }
+        }
     }
 
     companion object {
@@ -186,8 +195,8 @@ class ManagedSession(
             exitCodeWaitMs: Long = EXIT_CODE_WAIT_MS,
             killExitWaitMs: Long = KILL_EXIT_WAIT_MS,
         ): Long =
-            signalWaitMs + endGraceMs + endGraceMs + exitCodeWaitMs + killExitWaitMs + 2 * ProcessRunner.QUIT_WAIT_MS +
-                SCAN_MARGIN_MS
+            signalWaitMs + endGraceMs + endGraceMs + ProcessRunner.QUIT_WAIT_MS +
+                maxOf(exitCodeWaitMs + killExitWaitMs + ProcessRunner.QUIT_WAIT_MS, endGraceMs) + SCAN_MARGIN_MS
 
         fun endTimeoutMs(signalWaitMs: Long = SIGNAL_WAIT_MS): Long = endWorstCaseMs(signalWaitMs) + TIMEOUT_HEADROOM_MS
 

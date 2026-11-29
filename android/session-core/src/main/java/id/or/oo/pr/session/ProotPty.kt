@@ -42,6 +42,11 @@ class ProotPty(
         quitThenKill(session.pid, processes, ProcessRunner.QUIT_WAIT_MS, running, Process::sendSignal)
     }
 
+    override fun killSurvivors(): Set<Int> {
+        if (session.exitCode == null || session.pid <= 0) return emptySet()
+        return killSurvivors(session.pid, Process.myPid(), processes, Process::sendSignal)
+    }
+
     override fun close() {
         session.close()
     }
@@ -58,6 +63,11 @@ private const val QUIT_POLL_MS = 20L
 internal fun parentPid(stat: String): Int? {
     val afterName = stat.substringAfterLast(')', missingDelimiterValue = "").trim()
     return afterName.split(' ').getOrNull(1)?.toIntOrNull()
+}
+
+internal fun sessionId(stat: String): Int? {
+    val afterName = stat.substringAfterLast(')', missingDelimiterValue = "").trim()
+    return afterName.split(' ').getOrNull(3)?.toIntOrNull()
 }
 
 internal fun processState(stat: String): Char? =
@@ -98,4 +108,17 @@ internal fun quitThenKill(
         Thread.sleep(QUIT_POLL_MS)
     }
     tracees.filter { processes.alive(setOf(it)) }.forEach { signal(it, SIGKILL) }
+}
+
+internal fun killSurvivors(
+    proot: Int,
+    self: Int,
+    processes: ProotProcesses,
+    signal: (pid: Int, signal: Int) -> Unit,
+): Set<Int> {
+    val members = processes.sessionMembers(proot)
+    if (proot in members) return emptySet()
+    val survivors = members.filter { it != self }.toSet()
+    survivors.forEach { signal(it, SIGKILL) }
+    return survivors
 }
