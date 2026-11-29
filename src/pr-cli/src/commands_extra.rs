@@ -1,4 +1,4 @@
-use std::ffi::CString;
+use std::ffi::{CString, OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
@@ -13,8 +13,8 @@ use crate::plugin::{load_plugins, DistroPlugin};
 use crate::shared::{
     container_parent_dir, get_download_cache_dir, get_installed_rootfs_dir, get_oci_container_dir,
     get_oci_container_manifest_path, get_oci_containers_dir, get_plugins_dir,
-    is_valid_container_name, msg_error, msg_status, pending_container, resolve_installed_rootfs,
-    InstalledSourceType,
+    is_valid_container_name, msg_error, msg_status, path_alias, pending_container,
+    resolve_installed_rootfs, InstalledSourceType,
 };
 
 /// Remove a directory tree, handling 0000-permission proot bind-mount stubs.
@@ -394,6 +394,15 @@ pub fn command_rename(old_alias: &str, new_alias: &str) -> Result<(), String> {
     let installed_rootfs_dir = get_installed_rootfs_dir();
     let plugins_dir = get_plugins_dir();
 
+    if !is_valid_container_name(old_alias) {
+        println!();
+        msg_error(&format!(
+            "cannot rename because the distribution '{}' is not installed.",
+            old_alias
+        ));
+        return Err("not installed".to_string());
+    }
+
     if old_alias == new_alias {
         msg_error("the original and new distribution aliases should not be same.");
         return Err("same alias".to_string());
@@ -498,6 +507,21 @@ pub fn command_rename(old_alias: &str, new_alias: &str) -> Result<(), String> {
         return Err("target exists".to_string());
     }
     let renamed = fs::rename(&old_rootfs, &new_rootfs).map_err(|e| format!("rename rootfs: {}", e));
+    let relinked = match renamed {
+        Ok(()) => rewrite_l2s_targets(
+            Path::new(&new_rootfs),
+            &rootfs_spellings(Path::new(&old_rootfs)),
+            Path::new(&new_rootfs),
+        )
+        .map(|_| ())
+        .map_err(|e| {
+            format!(
+                "rewrite links in {}: {}; '{}' is renamed to '{}', and renaming it back restores its links",
+                new_rootfs, e, old_alias, new_alias
+            )
+        }),
+        Err(_) => Ok(()),
+    };
     target.finish()?;
     source.finish()?;
     renamed?;
@@ -517,9 +541,131 @@ pub fn command_rename(old_alias: &str, new_alias: &str) -> Result<(), String> {
             fs::copy(&old_plugin, &new_override).map_err(|e| format!("copy plugin: {}", e))?;
         }
     }
+    relinked?;
 
     msg_status("Finished.");
     Ok(())
+}
+
+pub(crate) fn rootfs_spellings(rootfs: &Path) -> Vec<PathBuf> {
+    let mut spellings = vec![rootfs.to_path_buf()];
+    spellings.extend(path_alias(rootfs));
+    spellings
+}
+
+fn at(path: &Path) -> impl Fn(std::io::Error) -> std::io::Error + '_ {
+    move |e| std::io::Error::new(e.kind(), format!("{}: {}", path.display(), e))
+}
+
+fn open_dir(dir: &Path, opened: &mut Vec<(PathBuf, u32)>) -> std::io::Result<Vec<OsString>> {
+    let mode = fs::symlink_metadata(dir)?.permissions().mode() & 0o7777;
+    if mode & 0o700 != 0o700 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700))?;
+        opened.push((dir.to_path_buf(), mode));
+    }
+    fs::read_dir(dir)?
+        .map(|entry| entry.map(|e| e.file_name()))
+        .collect()
+}
+
+fn walk_opening(
+    root: &Path,
+    visit: &mut dyn FnMut(&Path, &OsStr, &Path) -> std::io::Result<()>,
+    opened: &mut Vec<(PathBuf, u32)>,
+) -> std::io::Result<()> {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for name in open_dir(&dir, opened).map_err(at(&dir))? {
+            let path = dir.join(&name);
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(at(&path)(e)),
+            };
+            if meta.is_dir() {
+                pending.push(path);
+            } else if meta.file_type().is_symlink() {
+                let target = fs::read_link(&path).map_err(at(&path))?;
+                visit(&dir, &name, &target)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn walk_symlinks(
+    root: &Path,
+    visit: &mut dyn FnMut(&Path, &OsStr, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut opened = Vec::new();
+    let result = walk_opening(root, visit, &mut opened);
+    let failures: Vec<std::io::Error> = opened
+        .iter()
+        .rev()
+        .filter_map(|(dir, mode)| {
+            fs::set_permissions(dir, fs::Permissions::from_mode(*mode))
+                .err()
+                .map(|e| {
+                    at(dir)(std::io::Error::new(
+                        e.kind(),
+                        format!("restore mode {:04o}: {}", mode, e),
+                    ))
+                })
+        })
+        .collect();
+    match (result, failures.into_iter().next()) {
+        (result, None) => result,
+        (Ok(()), Some(restore)) => Err(restore),
+        (Err(e), Some(restore)) => {
+            Err(std::io::Error::new(e.kind(), format!("{}; {}", e, restore)))
+        }
+    }
+}
+
+fn replace_symlink(dir: &Path, name: &OsStr, target: &Path) -> std::io::Result<()> {
+    for n in 0..100 {
+        let temporary = dir.join(format!(".pr-cli-relink.{}.{}", std::process::id(), n));
+        match std::os::unix::fs::symlink(target, &temporary) {
+            Ok(()) => {
+                return fs::rename(&temporary, dir.join(name)).inspect_err(|_| {
+                    let _ = fs::remove_file(&temporary);
+                })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
+
+pub(crate) fn rewrite_l2s_targets(
+    rootfs: &Path,
+    old_prefixes: &[PathBuf],
+    new_root: &Path,
+) -> std::io::Result<usize> {
+    let mut rewritten = 0;
+    walk_symlinks(rootfs, &mut |dir, name, target| {
+        if target.starts_with(new_root) {
+            return Ok(());
+        }
+        let Some(rest) = old_prefixes
+            .iter()
+            .find_map(|prefix| target.strip_prefix(prefix).ok())
+        else {
+            return Ok(());
+        };
+        if !rest
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return Ok(());
+        }
+        let link = dir.join(name);
+        replace_symlink(dir, name, &new_root.join(rest)).map_err(at(&link))?;
+        rewritten += 1;
+        Ok(())
+    })?;
+    Ok(rewritten)
 }
 
 fn copy_times(meta: &fs::Metadata, path: &Path) -> std::io::Result<()> {
@@ -1414,6 +1560,545 @@ mod tests {
         assert_rootfs(&env.legacy().join("mydistro-old"));
         assert!(!has_marker(&env.legacy(), "mydistro"));
         assert!(!has_marker(&env.legacy(), "mydistro-old"));
+    }
+
+    fn seed_hard_link(rootfs: &Path) {
+        fs::create_dir_all(rootfs.join("usr/bin")).expect("create usr/bin");
+        fs::write(rootfs.join("usr/bin/real"), b"payload").expect("write real");
+        assert!(crate::oci::link_inside_root(
+            rootfs,
+            Path::new("usr/bin/x"),
+            Path::new("usr/bin/real"),
+            true
+        )
+        .expect("link"));
+    }
+
+    fn read_through(path: &Path) -> Option<Vec<u8>> {
+        fs::metadata(path).ok()?;
+        fs::read(path).ok()
+    }
+
+    fn link_tree(label: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let tmp_dir = unique_temp_dir(label);
+        let root = tmp_dir.join("root");
+        fs::create_dir_all(&root).expect("create root");
+        let old = tmp_dir.join("old");
+        let new = tmp_dir.join("new");
+        (tmp_dir, root, old, new)
+    }
+
+    #[test]
+    fn rewrite_l2s_targets_does_not_enter_a_symlinked_directory() {
+        let (tmp_dir, root, old, new) = link_tree("pr-cli-relink-no-follow");
+        let outside = tmp_dir.join("outside");
+        fs::create_dir_all(&outside).expect("create outside");
+        std::os::unix::fs::symlink(old.join("x"), outside.join("l")).expect("symlink l");
+        std::os::unix::fs::symlink(&outside, root.join("dir")).expect("symlink dir");
+
+        let count = rewrite_l2s_targets(&root, std::slice::from_ref(&old), &new).expect("rewrite");
+
+        assert_eq!(count, 0);
+        assert_eq!(fs::read_link(outside.join("l")).unwrap(), old.join("x"));
+        assert_eq!(fs::read_link(root.join("dir")).unwrap(), outside);
+        let _ = fs::remove_dir_all(tmp_dir);
+    }
+
+    fn fill_temporary_names(dir: &Path) {
+        for n in 0..100 {
+            fs::write(
+                dir.join(format!(".pr-cli-relink.{}.{}", std::process::id(), n)),
+                b"guest",
+            )
+            .expect("write taken");
+        }
+    }
+
+    #[test]
+    fn rewrite_l2s_targets_opens_closed_directories_and_closes_them_again() {
+        let (tmp_dir, root, old, new) = link_tree("pr-cli-relink-closed");
+        let modes = [("none", 0o000), ("list", 0o400), ("read-only", 0o555)];
+        for (dir, _) in modes {
+            fs::create_dir_all(root.join(dir).join("sub")).expect("create dir");
+            std::os::unix::fs::symlink(old.join(dir), root.join(dir).join("sub/a"))
+                .expect("symlink");
+            fs::set_permissions(
+                root.join(dir).join("sub"),
+                fs::Permissions::from_mode(0o500),
+            )
+            .expect("chmod sub");
+        }
+        for (dir, mode) in modes {
+            fs::set_permissions(root.join(dir), fs::Permissions::from_mode(mode)).expect("chmod");
+        }
+
+        let result = rewrite_l2s_targets(&root, std::slice::from_ref(&old), &new);
+
+        let seen: Vec<u32> = modes
+            .iter()
+            .map(|(dir, _)| mode_of(&root.join(dir)))
+            .collect();
+        for (dir, _) in modes {
+            fs::set_permissions(root.join(dir), fs::Permissions::from_mode(0o755)).expect("open");
+        }
+        assert_eq!(result.expect("rewrite"), 3);
+        assert_eq!(seen, [0o000, 0o400, 0o555]);
+        for (dir, _) in modes {
+            assert_eq!(mode_of(&root.join(dir).join("sub")), 0o500, "{}", dir);
+            assert_eq!(
+                fs::read_link(root.join(dir).join("sub/a")).unwrap(),
+                new.join(dir),
+                "{}",
+                dir
+            );
+        }
+        let _ = fs::remove_dir_all(tmp_dir);
+    }
+
+    fn walk_moving_a_closed_directory(label: &str, stop: bool) -> (String, std::io::Error) {
+        let (tmp_dir, root, old, _) = link_tree(label);
+        fs::create_dir_all(root.join("locked")).expect("create locked");
+        std::os::unix::fs::symlink(old.join("x"), root.join("locked/a")).expect("symlink a");
+        fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o500))
+            .expect("chmod locked");
+        let mut moving = |dir: &Path, _: &OsStr, _: &Path| {
+            fs::rename(dir, dir.with_file_name("moved"))?;
+            if stop {
+                return Err(std::io::Error::other("stop"));
+            }
+            Ok(())
+        };
+
+        let err = walk_symlinks(&root, &mut moving).expect_err("mode not restored");
+
+        assert_eq!(mode_of(&root.join("moved")), 0o700);
+        let restore = format!(
+            "{}: restore mode 0500: {}",
+            root.join("locked").display(),
+            std::io::Error::from_raw_os_error(libc::ENOENT)
+        );
+        let _ = fs::remove_dir_all(tmp_dir);
+        (restore, err)
+    }
+
+    #[test]
+    fn walk_symlinks_reports_a_mode_it_could_not_restore() {
+        let (restore, err) = walk_moving_a_closed_directory("pr-cli-walk-restore", false);
+
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(err.to_string(), restore);
+    }
+
+    #[test]
+    fn walk_symlinks_keeps_its_own_error_and_adds_the_mode_it_could_not_restore() {
+        let (restore, err) = walk_moving_a_closed_directory("pr-cli-walk-restore-stop", true);
+
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        assert_eq!(err.to_string(), format!("stop; {}", restore));
+    }
+
+    #[test]
+    fn rewrite_l2s_targets_reports_what_it_cannot_walk() {
+        let (tmp_dir, root, old, new) = link_tree("pr-cli-relink-errors");
+        let missing = root.join("missing");
+
+        let err = rewrite_l2s_targets(&missing, std::slice::from_ref(&old), &new)
+            .expect_err("missing root");
+
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            err.to_string()
+                .starts_with(&format!("{}: ", missing.display())),
+            "{}",
+            err
+        );
+        let _ = fs::remove_dir_all(tmp_dir);
+    }
+
+    #[test]
+    fn rewrite_l2s_targets_reports_an_entry_it_cannot_stat() {
+        let (tmp_dir, root, old, new) = link_tree("pr-cli-relink-long");
+        let mut deep = root.clone();
+        while deep.as_os_str().len() < 3900 {
+            deep.push("d".repeat(200));
+        }
+        fs::create_dir_all(&deep).expect("create deep");
+        let dir = fs::File::open(&deep).expect("open deep");
+        let name = CString::new("n".repeat(250)).expect("name");
+        let fd = unsafe {
+            libc::openat(
+                std::os::unix::io::AsRawFd::as_raw_fd(&dir),
+                name.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY,
+                0o644,
+            )
+        };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        unsafe { libc::close(fd) };
+
+        let err = rewrite_l2s_targets(&root, std::slice::from_ref(&old), &new)
+            .expect_err("entry it cannot stat");
+
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidFilename);
+        let _ = fs::remove_dir_all(tmp_dir);
+    }
+
+    #[test]
+    fn rewrite_l2s_targets_names_a_link_it_cannot_replace_and_closes_its_directory() {
+        let (tmp_dir, root, old, new) = link_tree("pr-cli-relink-full");
+        fs::create_dir_all(root.join("ro")).expect("create ro");
+        std::os::unix::fs::symlink(old.join("x"), root.join("ro/a")).expect("symlink a");
+        fill_temporary_names(&root.join("ro"));
+        fs::set_permissions(root.join("ro"), fs::Permissions::from_mode(0o555)).expect("chmod ro");
+
+        let result = rewrite_l2s_targets(&root, std::slice::from_ref(&old), &new);
+
+        let mode = mode_of(&root.join("ro"));
+        fs::set_permissions(root.join("ro"), fs::Permissions::from_mode(0o755))
+            .expect("chmod back");
+        let err = result.expect_err("no free temporary name");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(
+            err.to_string()
+                .starts_with(&format!("{}: ", root.join("ro/a").display())),
+            "{}",
+            err
+        );
+        assert_eq!(mode, 0o555);
+        assert_eq!(fs::read_link(root.join("ro/a")).unwrap(), old.join("x"));
+        assert_eq!(fs::read_dir(root.join("ro")).unwrap().count(), 101);
+        let _ = fs::remove_dir_all(tmp_dir);
+    }
+
+    #[test]
+    fn rewrite_l2s_targets_keeps_a_link_whose_rest_leaves_the_old_root() {
+        let (tmp_dir, root, old, new) = link_tree("pr-cli-relink-escape");
+        let escape = old.join("../../../x");
+        std::os::unix::fs::symlink(&escape, root.join("escape")).expect("symlink escape");
+        std::os::unix::fs::symlink(old.join("x"), root.join("a")).expect("symlink a");
+
+        let count = rewrite_l2s_targets(&root, std::slice::from_ref(&old), &new).expect("rewrite");
+
+        assert_eq!(count, 1);
+        assert_eq!(fs::read_link(root.join("escape")).unwrap(), escape);
+        assert_eq!(fs::read_link(root.join("a")).unwrap(), new.join("x"));
+        let _ = fs::remove_dir_all(tmp_dir);
+    }
+
+    #[test]
+    fn rewrite_l2s_targets_steps_over_a_taken_temporary_name() {
+        let (tmp_dir, root, old, new) = link_tree("pr-cli-relink-taken");
+        let taken = root.join(format!(".pr-cli-relink.{}.0", std::process::id()));
+        fs::write(&taken, b"guest").expect("write taken");
+        std::os::unix::fs::symlink(old.join("x"), root.join("a")).expect("symlink a");
+
+        let count = rewrite_l2s_targets(&root, std::slice::from_ref(&old), &new).expect("rewrite");
+
+        assert_eq!(count, 1);
+        assert_eq!(fs::read_link(root.join("a")).unwrap(), new.join("x"));
+        assert_eq!(fs::read(&taken).unwrap(), b"guest");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        let _ = fs::remove_dir_all(tmp_dir);
+    }
+
+    #[test]
+    fn rewrite_l2s_targets_leaves_links_already_under_the_new_root() {
+        let (tmp_dir, root, old, _) = link_tree("pr-cli-relink-nested");
+        let new = old.join("inner");
+        std::os::unix::fs::symlink(old.join("f"), root.join("a")).expect("symlink a");
+        std::os::unix::fs::symlink(new.join("g"), root.join("b")).expect("symlink b");
+
+        let count = rewrite_l2s_targets(&root, std::slice::from_ref(&old), &new).expect("rewrite");
+
+        assert_eq!(count, 1);
+        assert_eq!(fs::read_link(root.join("a")).unwrap(), new.join("f"));
+        assert_eq!(fs::read_link(root.join("b")).unwrap(), new.join("g"));
+        let _ = fs::remove_dir_all(tmp_dir);
+    }
+
+    #[test]
+    fn rename_refuses_a_plugin_alias_and_renders_the_plugin_of_the_old_name() {
+        let env = TestPrefix::new("pr-cli-rename-plugins");
+        seed_rootfs(&env.legacy().join("mydistro"));
+        for (alias, name) in [("mydistro", "Mine"), ("debian", "Debian")] {
+            fs::write(
+                env.prefix.join(format!("etc/pr/{}.sh", alias)),
+                format!(
+                    "DISTRO_NAME=\"{}\"\nTARBALL_URL_aarch64=\"https://example.invalid/{}.tar.xz\"\nTARBALL_SHA256_aarch64=\"abc\"\n",
+                    name, alias
+                ),
+            )
+            .expect("write plugin");
+        }
+
+        assert_eq!(
+            command_rename("mydistro", "debian").expect_err("plugin alias"),
+            "alias exists"
+        );
+        command_rename("mydistro", "other").expect("rename");
+
+        let rendered =
+            fs::read_to_string(env.prefix.join("etc/pr/other.override.sh")).expect("override");
+        assert!(
+            rendered.starts_with("DISTRO_NAME=\"Mine - other\"\n"),
+            "{}",
+            rendered
+        );
+        assert_rootfs(&env.legacy().join("other"));
+    }
+
+    #[test]
+    fn rename_reports_links_it_could_not_rewrite() {
+        let env = TestPrefix::new("pr-cli-rename-relink-fails");
+        let old = env.legacy().join("mydistro");
+        seed_rootfs(&old);
+        fs::create_dir_all(old.join("ro")).expect("create ro");
+        std::os::unix::fs::symlink(old.join("bin/sh"), old.join("ro/sh")).expect("symlink");
+        fill_temporary_names(&old.join("ro"));
+
+        let err = command_rename("mydistro", "other").expect_err("must report");
+
+        let renamed = env.legacy().join("other");
+        assert!(
+            err.starts_with(&format!(
+                "rewrite links in {}: {}: ",
+                renamed.display(),
+                renamed.join("ro/sh").display()
+            )),
+            "{}",
+            err
+        );
+        assert!(
+            err.ends_with(
+                "; 'mydistro' is renamed to 'other', and renaming it back restores its links"
+            ),
+            "{}",
+            err
+        );
+        assert_rootfs(&renamed);
+        assert!(!has_marker(&env.legacy(), "mydistro"));
+        assert!(!has_marker(&env.legacy(), "other"));
+    }
+
+    #[test]
+    fn rename_rewrites_links_in_a_read_only_directory() {
+        let env = TestPrefix::new("pr-cli-rename-read-only");
+        let old = env.legacy().join("mydistro");
+        seed_rootfs(&old);
+        seed_hard_link(&old);
+        fs::set_permissions(old.join("usr/bin"), fs::Permissions::from_mode(0o555))
+            .expect("chmod usr/bin");
+
+        let result = command_rename("mydistro", "other");
+
+        let renamed = env.legacy().join("other");
+        let mode = mode_of(&renamed.join("usr/bin"));
+        fs::set_permissions(renamed.join("usr/bin"), fs::Permissions::from_mode(0o755))
+            .expect("chmod back");
+        result.expect("rename");
+        assert_eq!(mode, 0o555);
+        assert_eq!(
+            read_through(&renamed.join("usr/bin/x")).as_deref(),
+            Some(&b"payload"[..])
+        );
+    }
+
+    #[test]
+    fn rename_keeps_hard_links_working() {
+        let env = TestPrefix::new("pr-cli-rename-l2s");
+        seed_rootfs(&env.legacy().join("mydistro"));
+        seed_hard_link(&env.legacy().join("mydistro"));
+
+        command_rename("mydistro", "other").expect("rename");
+
+        let renamed = env.legacy().join("other");
+        assert_eq!(
+            read_through(&renamed.join("usr/bin/x")).as_deref(),
+            Some(&b"payload"[..])
+        );
+        assert_eq!(
+            read_through(&renamed.join("usr/bin/real")).as_deref(),
+            Some(&b"payload"[..])
+        );
+        assert_eq!(
+            fs::read_link(renamed.join("usr/bin/x")).expect("read x"),
+            renamed.join(".l2s/.l2s.real0001")
+        );
+        assert_rootfs(&renamed);
+    }
+
+    #[test]
+    fn rename_rewrites_both_prefix_spellings() {
+        let tmp_dir = unique_temp_dir("pr-cli-rename-spellings");
+        let rootfs = tmp_dir.join("new");
+        fs::create_dir_all(rootfs.join("usr/bin")).expect("create usr/bin");
+        let old = Path::new("/data/data/id.or.oo.pr/files/usr/var/lib/pr/installed-rootfs/old");
+        let alias = Path::new("/data/user/0/id.or.oo.pr/files/usr/var/lib/pr/installed-rootfs/old");
+        std::os::unix::fs::symlink(old.join(".l2s/.l2s.a0001"), rootfs.join("usr/bin/a"))
+            .expect("symlink a");
+        std::os::unix::fs::symlink(alias.join(".l2s/.l2s.b0001"), rootfs.join("usr/bin/b"))
+            .expect("symlink b");
+
+        let spellings = rootfs_spellings(old);
+        let count = rewrite_l2s_targets(&rootfs, &spellings, &rootfs).expect("rewrite");
+
+        assert_eq!(spellings, [old.to_path_buf(), alias.to_path_buf()]);
+        assert_eq!(count, 2);
+        assert_eq!(
+            fs::read_link(rootfs.join("usr/bin/a")).expect("read a"),
+            rootfs.join(".l2s/.l2s.a0001")
+        );
+        assert_eq!(
+            fs::read_link(rootfs.join("usr/bin/b")).expect("read b"),
+            rootfs.join(".l2s/.l2s.b0001")
+        );
+        let _ = fs::remove_dir_all(tmp_dir);
+    }
+
+    #[test]
+    fn rename_leaves_unrelated_links_alone() {
+        let env = TestPrefix::new("pr-cli-rename-unrelated");
+        let old = env.legacy().join("mydistro");
+        seed_rootfs(&old);
+        seed_hard_link(&old);
+        let unrelated = [
+            (
+                "other-container",
+                env.legacy().join("another/.l2s/.l2s.z0001"),
+            ),
+            ("same-start", env.legacy().join("mydistro-2/bin/sh")),
+            ("outside", env.prefix.join("etc/pr/mydistro.sh")),
+            ("guest", PathBuf::from("/usr/lib/os-release")),
+            ("relative", PathBuf::from("../usr/lib/os-release")),
+        ];
+        for (name, target) in &unrelated {
+            std::os::unix::fs::symlink(target, old.join("bin").join(name)).expect("symlink");
+        }
+
+        command_rename("mydistro", "other").expect("rename");
+
+        let renamed = env.legacy().join("other");
+        for (name, target) in &unrelated {
+            assert_eq!(
+                &fs::read_link(renamed.join("bin").join(name)).expect("read link"),
+                target,
+                "{}",
+                name
+            );
+        }
+        assert_eq!(
+            fs::read_link(renamed.join("usr/bin/x")).expect("read x"),
+            renamed.join(".l2s/.l2s.real0001")
+        );
+    }
+
+    #[test]
+    fn rename_refuses_a_path_as_the_old_name() {
+        let env = TestPrefix::new("pr-cli-rename-old-path");
+        seed_rootfs(&env.legacy().join("alpine"));
+        seed_rootfs(&env.containers().join("box/rootfs"));
+
+        for old in ["./alpine", "./../pr/containers/box", "./../containers/box"] {
+            assert_eq!(
+                command_rename(old, "moved").expect_err("must refuse"),
+                "not installed",
+                "{}",
+                old
+            );
+        }
+
+        assert_rootfs(&env.legacy().join("alpine"));
+        assert_rootfs(&env.containers().join("box/rootfs"));
+        assert!(!env.legacy().join("moved").exists());
+    }
+
+    #[test]
+    fn restore_rewrites_links_from_another_prefix() {
+        let env = TestPrefix::new("pr-cli-restore-relocate");
+        let elsewhere = env.base.join("elsewhere/usr/var/lib/pr");
+        let legacy = elsewhere.join("installed-rootfs/mydistro");
+        let oci = elsewhere.join("containers/box/rootfs");
+        for rootfs in [&legacy, &oci] {
+            seed_rootfs(rootfs);
+            seed_hard_link(rootfs);
+        }
+        let output = env.base.join("moved.tar.gz");
+        write_backup(
+            &output,
+            &[
+                (PathBuf::from("installed-rootfs/mydistro"), legacy.clone()),
+                (
+                    PathBuf::from("containers/box"),
+                    elsewhere.join("containers/box"),
+                ),
+            ],
+        )
+        .expect("backup");
+        force_remove_dir_all(&env.base.join("elsewhere"));
+
+        command_restore(output.to_str().unwrap()).expect("restore");
+
+        for rootfs in [
+            env.legacy().join("mydistro"),
+            env.containers().join("box/rootfs"),
+        ] {
+            assert_eq!(
+                read_through(&rootfs.join("usr/bin/x")).as_deref(),
+                Some(&b"payload"[..]),
+                "{}",
+                rootfs.display()
+            );
+            assert_eq!(
+                read_through(&rootfs.join("usr/bin/real")).as_deref(),
+                Some(&b"payload"[..]),
+                "{}",
+                rootfs.display()
+            );
+            assert_rootfs(&rootfs);
+        }
+    }
+
+    #[test]
+    fn restore_leaves_unrelated_links_alone() {
+        let env = TestPrefix::new("pr-cli-restore-unrelated");
+        let elsewhere = env.base.join("elsewhere/usr/var/lib/pr");
+        let legacy = elsewhere.join("installed-rootfs/mydistro");
+        seed_rootfs(&legacy);
+        seed_hard_link(&legacy);
+        let unrelated = [
+            ("relative", PathBuf::from("../usr/lib/os-release")),
+            (
+                "other-container",
+                elsewhere.join("installed-rootfs/another/.l2s/.l2s.z0001"),
+            ),
+            ("escape", legacy.join("../../../x")),
+        ];
+        for (name, target) in &unrelated {
+            std::os::unix::fs::symlink(target, legacy.join("bin").join(name)).expect("symlink");
+        }
+        let output = env.base.join("unrelated.tar.gz");
+        write_backup(
+            &output,
+            &[(PathBuf::from("installed-rootfs/mydistro"), legacy.clone())],
+        )
+        .expect("backup");
+        force_remove_dir_all(&env.base.join("elsewhere"));
+
+        command_restore(output.to_str().unwrap()).expect("restore");
+
+        let restored = env.legacy().join("mydistro");
+        for (name, target) in &unrelated {
+            assert_eq!(
+                &fs::read_link(restored.join("bin").join(name)).expect("read link"),
+                target,
+                "{}",
+                name
+            );
+        }
+        assert_eq!(
+            fs::read_link(restored.join("usr/bin/x")).expect("read x"),
+            restored.join(".l2s/.l2s.real0001")
+        );
     }
 
     #[test]
