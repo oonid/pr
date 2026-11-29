@@ -8,14 +8,17 @@ use crate::shared::*;
 fn android_log(msg: &str) {
     unsafe {
         let c_msg = std::ffi::CString::new(msg).unwrap_or_default();
-        let tag = b"PR\0".as_ptr() as *const i8;
-        __android_log_write(4, tag, c_msg.as_ptr() as *const i8);
+        __android_log_write(4, c"PR".as_ptr(), c_msg.as_ptr());
     }
 }
 
 #[cfg(target_os = "android")]
 extern "C" {
-    fn __android_log_write(prio: i32, tag: *const i8, text: *const i8) -> i32;
+    fn __android_log_write(
+        prio: i32,
+        tag: *const std::ffi::c_char,
+        text: *const std::ffi::c_char,
+    ) -> i32;
 }
 
 #[cfg(not(target_os = "android"))]
