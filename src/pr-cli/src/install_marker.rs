@@ -71,6 +71,45 @@ impl InstallMarker {
     }
 }
 
+pub struct ContainerLock {
+    _file: File,
+}
+
+impl ContainerLock {
+    pub fn shared(dir: &Path) -> Result<Option<Self>, String> {
+        lock_container(dir, libc::LOCK_SH)
+    }
+}
+
+fn lock_container(dir: &Path, operation: libc::c_int) -> Result<Option<ContainerLock>, String> {
+    for _ in 0..CLAIM_ATTEMPTS {
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(dir)
+        {
+            Ok(file) => file,
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
+                ) =>
+            {
+                return Ok(None)
+            }
+            Err(e) => return Err(format!("open {}: {}", dir.display(), e)),
+        };
+        if lock(&file, operation) {
+            if still_at(&file, dir) {
+                return Ok(Some(ContainerLock { _file: file }));
+            }
+            continue;
+        }
+        std::thread::sleep(CLAIM_RETRY_DELAY);
+    }
+    Err(BUSY.to_string())
+}
+
 const CLAIM_ATTEMPTS: u32 = 10;
 const CLAIM_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(20);
 
@@ -166,6 +205,31 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn a_container_lock_skips_what_is_not_a_directory_and_reports_other_errors() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = unique_temp_dir("pr-cli-container-lock");
+        fs::create_dir_all(parent.join("sealed")).expect("create dir");
+        fs::write(parent.join("file"), b"x").expect("write file");
+        std::os::unix::fs::symlink("sealed", parent.join("link")).expect("symlink");
+        for name in ["gone", "file", "link"] {
+            assert!(
+                matches!(ContainerLock::shared(&parent.join(name)), Ok(None)),
+                "{}",
+                name
+            );
+        }
+        fs::set_permissions(parent.join("sealed"), fs::Permissions::from_mode(0o000))
+            .expect("chmod");
+
+        let result = ContainerLock::shared(&parent.join("sealed"));
+
+        fs::set_permissions(parent.join("sealed"), fs::Permissions::from_mode(0o700))
+            .expect("chmod back");
+        assert!(matches!(&result, Err(e) if e.starts_with("open ")));
+        let _ = fs::remove_dir_all(parent);
     }
 
     #[test]
