@@ -273,7 +273,7 @@ build_proot() {
     [ -x "$objcopy" ] || die "OBJCOPY not found: $objcopy"
     [ -x "$objdump" ] || die "OBJDUMP not found: $objdump"
 
-    local cflags="--sysroot=${sysroot} -I${sysroot}/usr/include -ffile-prefix-map=${PROJECT_ROOT}/="
+    local cflags="--sysroot=${sysroot} -I${sysroot}/usr/include -ffile-prefix-map=${PROJECT_ROOT}/= -fno-emulated-tls"
     local ldflags="--sysroot=${sysroot} -L${sysroot}/usr/lib -ltalloc -static -Wl,-z,noexecstack,-z,max-page-size=16384"
 
     info "Building with CC=${cc##*/} ..."
