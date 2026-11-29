@@ -1,6 +1,6 @@
 [target.aarch64-linux-android]
 linker = "../../build/ndk/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang"
-rustflags = []
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
 
 [env]
 CC_aarch64-linux-android = { value = "../../build/ndk/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang", relative = true }

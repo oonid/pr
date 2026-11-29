@@ -51,7 +51,7 @@ embeds it, for `aarch64-linux-android` in release mode. It passes
 `cargo --config`, which adds to the rustflags in `.cargo/config.toml` instead of replacing them, so
 panic locations name `/cargo/registry/...` rather than the build machine's home directory. A third remap maps the Rust sysroot's `lib/rustlib/src/rust` to `/rustc/<commit-hash>`: with the `rust-src` component installed, rustc points standard-library locations at that local copy, while a toolchain without it (as in CI) keeps `/rustc/<commit-hash>/library`. With all three, a local build and CI's are byte-identical. It copies
 pr-cli to `android/proot-engine/src/main/jniLibs/arm64-v8a/libpr-cli.so`, checks the copy matches,
-and fails if `$CARGO_HOME`, the Rust sysroot or the project path is still in the binary. CI uses it.
+and fails if `$CARGO_HOME`, the Rust sysroot or the project path is still in the binary. Before copying, it fails if any `LOAD` segment of the test binary or of pr-cli is aligned below `0x4000` (`readelf -W -l`), which Android 16 KiB-page devices need. It also fails up front when `strings` or `readelf` is missing. CI uses it.
 
 Both crates link with the NDK r27c that `build.sh` downloads and checks into `build/ndk/android-ndk-r27c`: their `.cargo/config.toml` names it by a path relative to the crate, so run `build.sh` once first. CI links that directory to the r27c it installs with `sdkmanager`.
 
