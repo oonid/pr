@@ -41,6 +41,19 @@ pub fn status(status: &'static str) -> Step {
     }
 }
 
+pub fn redirect(location: &str) -> Step {
+    Step::Reply {
+        status: "302 Found",
+        headers: vec![("Location".to_string(), location.to_string())],
+        body: Vec::new(),
+    }
+}
+
+pub fn closed_base() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    format!("http://{}", listener.local_addr().expect("local addr"))
+}
+
 #[derive(Debug, Clone)]
 pub struct Request {
     pub path: String,

@@ -1573,6 +1573,70 @@ mod tests {
         assert_eq!(fs::read(out.join("tool")).unwrap(), b"tool");
     }
 
+    fn hard_linked_tool_box(env: &TestPrefix) -> PathBuf {
+        let rootfs = env.containers().join("box/rootfs");
+        fs::create_dir_all(rootfs.join("usr/bin")).expect("create usr/bin");
+        fs::write(rootfs.join("usr/bin/tool"), b"tool").expect("write tool");
+        crate::oci::link_inside_root(
+            &rootfs,
+            Path::new("usr/bin/tool2"),
+            Path::new("usr/bin/tool"),
+            true,
+        )
+        .expect("link tool2");
+        assert!(fs::symlink_metadata(rootfs.join("usr/bin/tool"))
+            .expect("stat tool")
+            .file_type()
+            .is_symlink());
+        rootfs
+    }
+
+    #[test]
+    fn copy_reads_a_hard_linked_guest_file() {
+        let env = TestPrefix::new("pr-cli-copy-l2s-read");
+        hard_linked_tool_box(&env);
+        let out = env.base.join("out");
+        fs::create_dir_all(&out).expect("create out");
+
+        assert_eq!(
+            command_copy("box:/usr/bin/tool", out.to_str().unwrap()),
+            Ok(())
+        );
+
+        let names: Vec<_> = fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("tool")]);
+        assert_eq!(fs::read(out.join("tool")).unwrap(), b"tool");
+    }
+
+    #[test]
+    fn copy_into_a_hard_linked_guest_file_updates_every_name() {
+        let env = TestPrefix::new("pr-cli-copy-l2s-write");
+        let rootfs = hard_linked_tool_box(&env);
+        let file = env.base.join("tool");
+        fs::write(&file, b"new tool").expect("write file");
+
+        assert_eq!(
+            command_copy(file.to_str().unwrap(), "box:/usr/bin/tool"),
+            Ok(())
+        );
+
+        for name in ["usr/bin/tool", "usr/bin/tool2"] {
+            assert!(fs::symlink_metadata(rootfs.join(name))
+                .expect("stat name")
+                .file_type()
+                .is_symlink());
+            assert_eq!(
+                fs::read(rootfs.join(name)).unwrap(),
+                b"new tool",
+                "{}",
+                name
+            );
+        }
+    }
+
     #[test]
     fn copy_creates_missing_directories_inside_the_rootfs() {
         let env = TestPrefix::new("pr-cli-copy-missing-parent");
