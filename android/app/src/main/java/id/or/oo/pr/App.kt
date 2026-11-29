@@ -3,6 +3,7 @@ package id.or.oo.pr
 import android.app.Application
 import android.content.Intent
 import android.net.ConnectivityManager
+import android.util.Log
 import id.or.oo.pr.engine.NetworkDns
 import id.or.oo.pr.engine.ProotHost
 import id.or.oo.pr.session.NotificationEndedNotifier
@@ -72,6 +73,6 @@ class App : Application(), ProotHost, SessionHost {
 
     override fun onCreate() {
         super.onCreate()
-        PrBootstrap(this, this, BOOTSTRAP_VERSION).run()
+        if (!PrBootstrap(this, this, BOOTSTRAP_VERSION).run()) Log.w("PR", "Bootstrap did not complete")
     }
 }

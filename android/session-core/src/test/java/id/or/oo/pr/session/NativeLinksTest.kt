@@ -143,4 +143,33 @@ class NativeLinksTest {
         assertEquals("pr-cli", target("prc"))
         assertEquals(File(tmp.root, "busybox").absolutePath, target("other"))
     }
+
+    @Test
+    fun ensureReplacesALinkWithoutAGap() {
+        val old = tmp.newFolder("old-lib")
+        File(old, "libproot.so").writeText("old")
+        bin("proot").parentFile!!.mkdirs()
+        symlink(File(old, "libproot.so").absolutePath, bin("proot").absolutePath)
+        val oldTarget = File(old, "libproot.so").absolutePath
+
+        links { target, link ->
+            if (target.endsWith("libproot.so")) {
+                assertEquals(oldTarget, runCatching { target("proot") }.getOrNull())
+            }
+            symlink(target, link)
+        }.ensure()
+
+        assertEquals(lib("libproot.so"), target("proot"))
+    }
+
+    @Test
+    fun aLeftoverTemporaryLinkIsReplaced() {
+        bin("proot").parentFile!!.mkdirs()
+        symlink(File(tmp.root, "gone/libproot.so").absolutePath, bin(".proot.new").absolutePath)
+
+        links().ensure()
+
+        assertEquals(lib("libproot.so"), target("proot"))
+        assertFalse(Files.exists(bin(".proot.new").toPath(), LinkOption.NOFOLLOW_LINKS))
+    }
 }
