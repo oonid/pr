@@ -80,6 +80,45 @@ A sink that throws loses only that output and the failure is logged once. `Bind`
 command are checked when built, and a missing pr-cli makes `open` fail. So does a bind whose host
 path does not exist, because proot would only warn and run the session without that bind.
 
+### Cancel, End and the PTY contract
+
+**Cancel** (`ProcessRunner`, used by `PrCliCommand`). The runner signals by pid and never by
+command line:
+
+1. SIGTERM goes to the root, its descendants and every process traced by one of them (proot's
+   tracees, which may have been reparented to init).
+2. After `STOP_WAIT_MS` (2 s) each tracer, that is each proot, gets SIGQUIT. proot's handler
+   SIGKILLs its tracees and then exits through its event loop once they are gone.
+3. A rescan then SIGKILLs what is left. It starts only from the roots that are still alive and
+   the tracers, so the children and tracees of a reused pid are not found. The SIGKILL list is
+   still the first scan's members plus the rescan's, filtered to those still alive, and there is
+   no start-time check. A first-scan pid that was reused inside the window can therefore still
+   get SIGKILL; only its own children and tracees are spared. The tracers and the root are
+   killed last.
+
+A process that had already exited when the cancel arrived is not signalled at all.
+
+**End** (`ManagedSession.end()`), when proot dies but a guest process still holds the slave: the
+reader never sees the hangup, so End would never finish. `ProotPty.forceKill` sends SIGQUIT to
+proot and waits `QUIT_WAIT_MS` (500 ms). If proot is still running it SIGKILLs a fresh list of
+its tracees, then proot. If proot is gone it SIGKILLs the tracees found before the SIGQUIT. If
+proot has exited and the reader has still not returned after that and the grace period, End
+SIGKILLs every process in proot's session (the session id in `/proc/<pid>/stat`), never the app
+or proot, and closes the PTY, so the session ends. A process that called `setsid` and holds the
+slave is in another session and escapes the sweep: End finishes, but that process keeps running,
+untraced.
+
+**`Pty` implementers.** `ManagedSession.closePty()` marks the session closed and calls
+`pty.close()` before it takes the write lock, so that `close()` can wake a blocked `read` or
+`write`. A `write`, `resize` or `sendEof` that had already passed the closed check can therefore
+run after `close()` has been called, and must return or fail without touching a released
+descriptor. `read` after `close()` must return -1.
+
+**Bootstrap.** `PrBootstrap.run()` returns `true` when the prefix is ready. A failure to make a
+link (`IOException`, `ErrnoException` or `SecurityException`) is caught and logged, and `run()`
+returns `false`; the app logs that result and starts anyway. `NativeLinks.ensure` replaces a link
+atomically: it creates `.<name>.new` and renames it over the old one.
+
 ## 5. Build and CI
 
 - `android/settings.gradle.kts` includes `:session-core`; `:app` depends on it.

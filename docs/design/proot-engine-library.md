@@ -67,5 +67,19 @@ The `:app` module in `pr.oo.or.id` becomes a thin UI shell. It will:
 3. Delete all duplicated files from `rs.oo.or.id` (`engine/` package, `jniLibs/`, `termlib/`).
 4. Verify `rs`'s APK builds perfectly utilizing the composite dependency.
 
+### `ProotLauncher.Session.close()`
+
+`close()` hangs up the child and wakes a `read` or `write` that is blocked in another thread:
+
+- The master is opened `O_NONBLOCK`. The native `read` and `write` poll the master together with
+  an eventfd that `close()` signals; the public `PtyNative.read` and `write` still behave as
+  blocking calls.
+- A call made after `close()` returns -1 and never touches the descriptor, which the system may
+  have reused. The master and the eventfd are released when the last call in flight leaves.
+- `close()` never waits for a call in flight. A `read` or `write` that was already inside the
+  native code may return after `close()` has returned.
+- If the eventfd cannot be created, `close()` cannot wake a blocked call: the call returns only
+  when the master next becomes readable or writable or is hung up. This is logged once.
+
 ## 5. End State
 Single source of truth for the proot execution engine. Any updates to proot, bash, busybox, or `pr-cli` instantly propagate to `rs.oo.or.id` (and any future clients) without manual file synchronization.
