@@ -6,6 +6,7 @@ plugins {
 android {
     namespace = "org.connectbot.terminal"
     compileSdk = 37
+    ndkVersion = "27.2.12479018"
 
     defaultConfig {
         minSdk = 28
