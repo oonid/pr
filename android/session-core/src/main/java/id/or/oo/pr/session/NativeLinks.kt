@@ -3,6 +3,7 @@ package id.or.oo.pr.session
 import android.util.Log
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 internal class NativeLinks(
     private val prefixDir: File,
@@ -42,14 +43,17 @@ internal class NativeLinks(
                 continue
             }
 
-            if (link.exists()) {
-                if (link.canonicalPath == target.canonicalPath) continue
-                link.delete()
-            } else if (Files.isSymbolicLink(link.toPath())) {
-                link.delete()
-            }
+            if (link.exists() && link.canonicalPath == target.canonicalPath) continue
 
-            symlink(target.absolutePath, link.absolutePath)
+            val tmp = File(binDir, ".$name.new")
+            Files.deleteIfExists(tmp.toPath())
+            symlink(target.absolutePath, tmp.absolutePath)
+            Files.move(
+                tmp.toPath(),
+                link.toPath(),
+                StandardCopyOption.ATOMIC_MOVE,
+                StandardCopyOption.REPLACE_EXISTING,
+            )
             Log.d(TAG, "Symlink: $name -> ${target.absolutePath}")
         }
     }
