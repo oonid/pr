@@ -7,7 +7,7 @@ Guide for AI coding agents working on this project.
 **pr** — Android app that runs Linux distributions via proot (ptrace-based root).
 - Android package: `id.or.oo.pr`
 - proot version: `5.4.0-pr`, fake kernel: `6.17.0-pr`
-- Languages: C (proot), Rust (pr-cli, test binary), Kotlin (Android app), POSIX sh (bootstrap)
+- Languages: C (proot), Rust (pr-cli, test binary), Kotlin (Android app)
 
 ## Privacy Policy
 
@@ -86,16 +86,16 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 # 1-3. Build the test binary and pr-cli, copy to jniLibs and check the copy
 scripts/build-pr-cli.sh
 # 4. Build APK
-cd android && rm -rf app/build && ./gradlew assembleDebug
+cd android && rm -rf proot-engine/build app/build && ./gradlew assembleDebug
 # 5. Install
 adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-**IMPORTANT:** Gradle caches jniLibs — clean `app/build` before building the APK (`build-pr-cli.sh` already checks the copy).
+**IMPORTANT:** The binaries live in `android/proot-engine/src/main/jniLibs`. Gradle copies them under `android/proot-engine/build` (merged and library jni) and `android/app/build` (merged and stripped native libs); remove both before building the APK after replacing a binary (`build-pr-cli.sh` already checks its copy).
 
 ## Testing
 
-CI runs `cargo fmt --check` and `cargo clippy -- -D warnings` (pr-cli and the test binary), `cargo test` (pr-cli), `:app:testDebugUnitTest`, `:session-core:testDebugUnitTest` and `:proot-engine:testDebugUnitTest` on pushes to `main` and on pull requests, with NDK r27c and Rust 1.97.1. Keep pr-cli and the test binary free of clippy warnings; raise the pinned Rust version on purpose, fixing any new lints in the same change.
+CI runs `cargo fmt --check`, `cargo clippy -- -D warnings` (pr-cli and the test binary, host and Android target) and `cargo test` (pr-cli), all with `--locked`, then `:app:testDebugUnitTest`, `:session-core:testDebugUnitTest`, `:proot-engine:testDebugUnitTest`, `:proot-engine:assembleDebugAndroidTest` and `:app:assembleRelease` (unsigned), on pushes to `main` and on pull requests, with NDK r27c and Rust 1.97.1. CI also rebuilds proot and pr-cli and compares the built binaries in `android/proot-engine/src/main/jniLibs` with the committed ones; it fails when they differ. A change to proot or pr-cli source must therefore be committed together with binaries rebuilt by `scripts/build.sh` and `scripts/build-pr-cli.sh` from the pinned inputs (`rust-toolchain.toml`, NDK r27c, `--locked`). Keep pr-cli and the test binary free of clippy warnings; raise the pinned Rust version on purpose, fixing any new lints in the same change.
 
 ### Android unit tests (JVM)
 
@@ -103,14 +103,14 @@ CI runs `cargo fmt --check` and `cargo clippy -- -D warnings` (pr-cli and the te
 cd android && ./gradlew :session-core:testDebugUnitTest :app:testDebugUnitTest :proot-engine:testDebugUnitTest
 # session-core, 237 tests: sessions, tasks, command sessions, terminal binds, Java constructors, End's /proc scan, PrCliCommand, ProcessRunner, bootstrap links
 # app, 72 tests: DistroOperations, InstalledContainers, NotificationAccess, RemovePrompt, TerminalKeys, TerminalStart
-# proot-engine, 5 tests: ProotLauncherTest (3), NetworkDnsTest (2)
+# proot-engine, 7 tests: ProotLauncherTest (5), NetworkDnsTest (2)
 ```
 
 ### PTY contract tests (instrumented)
 
 ```bash
 cd android && ./gradlew :proot-engine:connectedDebugAndroidTest
-# proot-engine, 23 instrumented tests (5 JVM tests run in CI)
+# proot-engine, 23 instrumented tests (7 JVM tests run in CI)
 ```
 
 - `PtyNativeContractTest.closingASessionSendsNothingToTheProgram` is skipped where `stty raw` is denied (for example the API 30 emulator). AGP's report lists that assumption skip as a failure ("AssumptionViolatedException: stty raw is denied here"); read it as a skip.
@@ -165,11 +165,17 @@ All native binaries (proot, loader, pr-cli) are named `lib*.so` in jniLibs/ so A
 
 ### Environment variable contract
 
-- `APP_PREFIX` — app files directory (e.g. `/data/data/id.or.oo.pr/files/usr`)
-- `APP_HOME` — app home directory
-- `APP_PACKAGE` — `id.or.oo.pr`
-- `PROOT_NO_SECCOMP=1` — silences proot's seccomp hint; proot installs no filter of its own, and the zygote's cannot be removed
-- `PROOT_LOADER` — path to proot loader in nativeLibraryDir
+pr-cli reads these (`env::var` in `src/pr-cli/src`):
+
+- `APP_PREFIX` — app files directory (default `/data/data/id.or.oo.pr/files/usr`)
+- `APP_DNS_SERVERS` — DNS servers for the guest's resolver
+- `PROOT_DISTRO_KERNEL_RELEASE` — kernel release string passed to proot
+- `PROOT_TMP_DIR` — proot's temporary directory, then `TMPDIR`
+- `DISTRO_ARCH` — architecture override for installs
+- `TERM`, `COLORTERM` — terminal type passed to the guest
+- `ANDROID_ART_ROOT`, `ANDROID_DATA`, `ANDROID_I18N_ROOT`, `ANDROID_ROOT`, `ANDROID_RUNTIME_ROOT`, `ANDROID_TZDATA_ROOT`, `BOOTCLASSPATH`, `DEX2OATBOOTCLASSPATH`, `EXTERNAL_STORAGE` — copied into the guest when set
+
+pr-cli sets `PROOT_NO_SECCOMP=1` and `PROOT_LOADER` (`libproot-loader.so` in the native library directory) for the proot it starts; it does not read them.
 
 ### Shell commands inside proot
 
@@ -201,11 +207,14 @@ Commit message policy:
 - Keep subject/body informative, with wrapped body lines (target <= 72 cols).
 - Avoid migration-marketing phrasing; describe technical changes directly.
 
-### Coverage gate policy
+### Mutation testing policy
 
-- Preserve or improve test coverage on touched code.
-- Do not close a task unless coverage is at least 80%.
-- Prefer targeted tests first, then broader coverage runs when needed.
+This applies to behaviour changes in code, not to docs, CI or chore commits.
+
+- Write the test first and see it fail (red) before the code that makes it pass.
+- Then run a mutation check on the changed code: `cargo-mutants` scoped to the changed pr-cli files; for Kotlin, a manual mutation check (change an operator or condition and see a test fail), since pitest is not configured.
+- Every surviving mutant is either killed by a new test or noted in the PR with the reason it stays.
+- C code in proot and Android-only Rust are checked by red-first tests and device runs, not by mutation tools.
 
 ### Code style
 
@@ -215,12 +224,12 @@ Commit message policy:
 
 ## Critical Constraints
 
-1. **targetSdk is 35** — Play Store minimum. Works via PROOT_LOADER mechanism (unbundled loader binary in nativeLibraryDir).
+1. **targetSdk is 35** — Play Store minimum. Works via PROOT_LOADER mechanism (the loader binary in nativeLibraryDir).
 2. **W^X / SELinux** — Only nativeLibraryDir allows execve. Files in app data cannot be exec'd. The PROOT_LOADER mechanism works around this.
 3. **Zygote seccomp** traps syscalls with SIGSYS. The handlers stay for syscalls the filter blocks and proot can answer correctly; a handler that would rewrite a call it cannot carry over answers ENOSYS instead. See `docs/important-notes.md` for the list.
 4. **No host shell or host tools** — `PrBootstrap` prepares `files/usr` with Kotlin file APIs, and pr-cli does its file work in Rust. The APK ships no busybox; don't add a `/system/bin/sh` script or a host-tool call.
 5. **ARM64 x0 clobber bug** — register x0 may be clobbered by kernel before proot reads it at SIGSYS time. Handlers read their arguments from the ORIGINAL registers (`SYSARG_1` in chdir, fchdir and getcwd; the flags in renameat2 and faccessat2); the `rseq`/`default:` case reads the syscall number from CURRENT.
-6. **TLS alignment** — proot needs 64-byte PT_TLS alignment for Bionic. Build script checks this and stops if it is lower.
+6. **TLS alignment** — proot needs 64-byte PT_TLS alignment for Bionic. `scripts/build.sh` compiles proot with `-fno-emulated-tls`, so the 64-byte-aligned `__thread` variable in `tls-align.c` makes the linker emit a TLS segment aligned to 64. The script checks it and stops if it is lower; nothing is patched.
 7. **Fake root required** — `--change-id=0:0` (proot `-0`) must always be passed. dpkg and other tools check `getuid() == 0`.
 8. **Kernel release format** — `--kernel-release` takes ONLY the release string (e.g. `6.17.0-pr`), NOT the full `uname` output. The libc6 preinst script parses this with shell arithmetic.
 9. **Per-container `/tmp`** — a guest's `/tmp` is `<rootfs>/tmp` (persists with the container, removed with it). proot's temporary files and the SIGSYS log stay in `PROOT_TMP_DIR`, the app's cache; they no longer appear at a guest's `/tmp`, but a non-isolated session can still reach them by full path, as it can every app file, and an `--isolated` session cannot. Test deploys `/tmp/pit-<pid>-<hex>` and removes it; a Test killed mid-run can leave it, and the next Test on that container removes it.

@@ -1,6 +1,8 @@
 # Android APK Architecture
 
-Phase 4 builds the Android application that wraps the proot-distro infrastructure from Phases 1-3 into a standalone APK (`id.or.oo.pr`). It implements app bootstrapping (asset extraction, native lib setup), a Compose-based distro management UI, a terminal emulator using ConnectBot's termlib, and a PTY-based process execution bridge.
+Phase 4 builds the Android application that wraps the proot-distro infrastructure from Phases 1-3 into a standalone APK (`id.or.oo.pr`). It prepares the app's `files/usr` at start, and provides a Compose-based distro management UI, a terminal emulator using ConnectBot's termlib, and a PTY-based process execution bridge.
+
+32-bit guests are not supported: the build is arm64-only, and a 32-bit loader in app data cannot be executed.
 
 Status: **Complete** (commits `f71d547..f2eb29d`)
 

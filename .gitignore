@@ -1,5 +1,8 @@
 *.o
 *.so
+!android/proot-engine/src/main/jniLibs/arm64-v8a/libpr-cli.so
+!android/proot-engine/src/main/jniLibs/arm64-v8a/libproot-loader.so
+!android/proot-engine/src/main/jniLibs/arm64-v8a/libproot.so
 *.a
 *.d
 *.swp

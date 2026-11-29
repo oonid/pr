@@ -64,9 +64,21 @@ Our engine handles all of these:
 
 ### Prerequisites
 
-- Android SDK with NDK r27c (auto-downloaded by build script)
-- Rust toolchain with `aarch64-linux-android` target
-- Java 17+
+- Rust 1.97.1, pinned in `rust-toolchain.toml`, with the `aarch64-linux-android` target
+- JDK 17
+- Android SDK. The pinned `ndkVersion` makes Gradle install NDK 27.2 into the SDK (about 2 GB) on the first build
+- NDK r27c, downloaded and checked by `scripts/build.sh`
+- Host tools used by the scripts: `curl`, `unzip`, `sha256sum`, `readelf`, `strings`, `file`, `make`
+
+### Submodules
+
+The build needs two submodules; fetch them with:
+
+```bash
+git submodule update --init vendor/samba vendor/termlib
+```
+
+`vendor/proot`, `vendor/termux-proot` and `vendor/samba` now use https URLs. In a clone made earlier, run `git submodule sync` once so they pick up the new URLs.
 
 ### Build steps
 
@@ -93,7 +105,7 @@ The version comes from `-PprVersionCode=<n>` and `-PprVersionName=<name>` (defau
 
 ## Testing
 
-CI checks formatting and runs clippy with warnings as errors on pr-cli and the test binary, runs the host-side unit suites (`cargo test` for pr-cli, `:app:testDebugUnitTest`, `:session-core:testDebugUnitTest` and `:proot-engine:testDebugUnitTest`) on pushes to `main` and on pull requests, then builds proot with NDK r27c and the APK.
+CI checks formatting, runs Android clippy with warnings as errors on pr-cli and the test binary, and runs the host-side unit suites (`cargo ... --locked` for pr-cli, `:app:testDebugUnitTest`, `:session-core:testDebugUnitTest` and `:proot-engine:testDebugUnitTest`) on pushes to `main` and on pull requests. It also builds `:proot-engine:assembleDebugAndroidTest` and the unsigned `:app:assembleRelease`, and compares the `jniLibs` binaries it builds with the committed ones, failing when they differ. A change to proot or pr-cli source must be committed with binaries rebuilt by `scripts/build.sh` and `scripts/build-pr-cli.sh` using the pinned inputs (`rust-toolchain.toml`, NDK r27c, `--locked`).
 
 ### Android unit tests (JVM)
 
@@ -101,7 +113,7 @@ CI checks formatting and runs clippy with warnings as errors on pr-cli and the t
 cd android && ./gradlew :session-core:testDebugUnitTest :app:testDebugUnitTest
 ```
 
-**237 tests in `:session-core`**: session lifetime (`SessionManager` with its sessions and tasks, `ManagedSession`, `ServiceState`, notifications and their actions), command sessions (`CommandSessionFactory`, `Bind`, end policy, signal wait), terminal binds, the factories' constructors as a Java host sees them, End's `/proc` scan through a fake process table (`ProotProcesses`), `PrCliCommand`, the bootstrap's links (`NativeLinks`) and `ProcessRunner` (including cancel's SIGQUIT step), which runs real `/bin/sh` processes and skips on hosts without `/proc`. **72 tests in `:app`**: the list's operations (`DistroOperations`, `InstalledContainers`), Remove's confirmation text (`RemovePrompt`), the notification banner's choices (`NotificationAccess`), the key row's one-shot Ctrl and Alt, its key codes, and paste (`TerminalKeys`) and what a restored terminal does (`TerminalStart`). `./gradlew :proot-engine:testDebugUnitTest` runs the engine's 5 JVM tests.
+**237 tests in `:session-core`**: session lifetime (`SessionManager` with its sessions and tasks, `ManagedSession`, `ServiceState`, notifications and their actions), command sessions (`CommandSessionFactory`, `Bind`, end policy, signal wait), terminal binds, the factories' constructors as a Java host sees them, End's `/proc` scan through a fake process table (`ProotProcesses`), `PrCliCommand`, the bootstrap's links (`NativeLinks`) and `ProcessRunner` (including cancel's SIGQUIT step), which runs real `/bin/sh` processes and skips on hosts without `/proc`. **72 tests in `:app`**: the list's operations (`DistroOperations`, `InstalledContainers`), Remove's confirmation text (`RemovePrompt`), the notification banner's choices (`NotificationAccess`), the key row's one-shot Ctrl and Alt, its key codes, and paste (`TerminalKeys`) and what a restored terminal does (`TerminalStart`). `./gradlew :proot-engine:testDebugUnitTest` runs the engine's 7 JVM tests.
 
 ### Host-side (pr-cli unit tests)
 

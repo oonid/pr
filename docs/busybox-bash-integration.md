@@ -334,7 +334,7 @@ PROOT_NO_SECCOMP=1       # CRITICAL: required on Android 14+
 
 ### 3. Only arm64 supported currently
 
-All binaries are aarch64 only. The `build.sh` supports arm (32-bit) but we haven't tested it. Phase 4 should:
+All binaries are aarch64 only. `build.sh` builds arm64 only and rejects arm (32-bit). Phase 4 should:
 - Bundle arm64 binaries only for v1
 - Add runtime arch detection if supporting multiple ABIs later
 - `proot` is placed in `jniLibs/` with ABI-specific subdirectories
