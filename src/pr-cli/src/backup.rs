@@ -1,11 +1,14 @@
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
-use crate::commands_extra::force_remove_dir_all;
+use crate::commands_extra::{
+    force_remove_dir_all, rewrite_l2s_targets, rootfs_spellings, walk_symlinks,
+};
 use crate::install::unpack_entry;
 use crate::install_marker::InstallMarker;
 use crate::oci::{decompressed_reader, link_inside_root, sanitize_layer_path};
@@ -94,6 +97,104 @@ mod tests {
         append_tree(&mut builder, &missing, Path::new("x")).expect("skip vanished file");
         let bytes = builder.into_inner().expect("finish");
         assert!(bytes.iter().all(|b| *b == 0));
+    }
+
+    fn unique_dir(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "pr-cli-backup-{}-{}-{}",
+            label,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn l2s_root_finds_where_a_link_was_made() {
+        let root = unique_dir("l2s-root");
+        for dir in [".l2s", "usr/bin", "a"] {
+            fs::create_dir_all(root.join(dir)).expect("create dir");
+        }
+        for data in [
+            ".l2s/.l2s.real0001.0002",
+            ".l2s/real0001.0002",
+            ".l2s/other.0002",
+            "usr/bin/.l2s.tool0001.0002",
+            "a/.l2s.x0001.0002",
+        ] {
+            fs::write(root.join(data), b"data").expect("write data");
+        }
+        let store = root.join(".l2s");
+        let bin = root.join("usr/bin");
+        let found = |dir: &Path, name: &str, target: &str| {
+            l2s_root(&root, dir, OsStr::new(name), Path::new(target))
+        };
+
+        let old = Some(PathBuf::from("/old/box"));
+        assert_eq!(
+            found(&store, ".l2s.real0001", "/old/box/.l2s/.l2s.real0001.0002"),
+            old
+        );
+        assert_eq!(
+            found(&bin, ".l2s.tool0001", "/old/box/usr/bin/.l2s.tool0001.0002"),
+            old
+        );
+        assert_eq!(
+            found(&store, "real0001", "/old/box/.l2s/real0001.0002"),
+            None
+        );
+        assert_eq!(
+            found(&store, ".l2s.real0001", "/old/box/.l2s/other.0002"),
+            None
+        );
+        assert_eq!(
+            found(&store, ".l2s.gone0001", "/old/box/.l2s/.l2s.gone0001.0002"),
+            None
+        );
+        assert_eq!(
+            found(&root.join("a"), ".l2s.x0001", "z/a/.l2s.x0001.0002"),
+            None
+        );
+        assert_eq!(
+            found(&bin, ".l2s.tool0001", "/old/box/sbin/.l2s.tool0001.0002"),
+            None
+        );
+        assert_eq!(
+            found(&store, ".l2s.real0001", "/.l2s/.l2s.real0001.0002"),
+            None
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn archived_roots_names_both_spellings_and_skips_the_destination() {
+        let root = unique_dir("archived-roots");
+        let store = root.join(".l2s");
+        fs::create_dir_all(&store).expect("create store");
+        let old = Path::new("/data/user/0/other.pkg/files/usr/var/lib/pr/installed-rootfs/box");
+        let destination =
+            Path::new("/data/data/id.or.oo.pr/files/usr/var/lib/pr/installed-rootfs/box");
+        for (name, from) in [(".l2s.a0001", old), (".l2s.b0001", destination)] {
+            fs::write(store.join(format!("{}.0002", name)), b"data").expect("write data");
+            std::os::unix::fs::symlink(
+                from.join(".l2s").join(format!("{}.0002", name)),
+                store.join(name),
+            )
+            .expect("symlink");
+        }
+
+        let roots = archived_roots(&root, destination).expect("roots");
+
+        assert_eq!(
+            roots,
+            [
+                old.to_path_buf(),
+                PathBuf::from("/data/data/other.pkg/files/usr/var/lib/pr/installed-rootfs/box")
+            ]
+        );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -328,6 +429,7 @@ pub fn restore_backup(archive: &Path, dirs: &BackupDirs) -> Result<Vec<String>, 
     let mut replaced: Vec<PathBuf> = Vec::new();
     let result = unpack_backup(archive, dirs, &mut staged, &mut plugins)
         .and_then(|_| check_plugins(&staged, &plugins))
+        .and_then(|_| relocate_links(dirs, &staged))
         .and_then(|_| move_into_place(dirs, &mut staged, &plugins, &mut replaced));
     for entry in staged.values() {
         force_remove_dir_all(&entry.staging);
@@ -350,6 +452,56 @@ fn check_plugins(
         if !staged.contains_key(&(Kind::Legacy, plugin_alias(file).to_string())) {
             return Err(format!("plugin {} has no container in the backup", file));
         }
+    }
+    Ok(())
+}
+
+fn l2s_root(root: &Path, dir: &Path, name: &OsStr, target: &Path) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let data = target.file_name()?;
+    let shaped =
+        name.as_bytes().starts_with(b".l2s.") && data.as_bytes().starts_with(name.as_bytes());
+    let present = fs::symlink_metadata(dir.join(data)).is_ok_and(|meta| meta.is_file());
+    if !shaped || !present || !target.is_absolute() {
+        return None;
+    }
+    let relative = dir.strip_prefix(root).ok()?;
+    let parent = target.parent()?;
+    if !parent.ends_with(relative) {
+        return None;
+    }
+    parent
+        .ancestors()
+        .nth(relative.components().count())
+        .filter(|old| old.parent().is_some())
+        .map(Path::to_path_buf)
+}
+
+fn archived_roots(root: &Path, destination: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut roots = BTreeSet::new();
+    walk_symlinks(root, &mut |dir, name, target| {
+        roots.extend(l2s_root(root, dir, name, target).filter(|old| old != destination));
+        Ok(())
+    })?;
+    Ok(roots.iter().flat_map(|old| rootfs_spellings(old)).collect())
+}
+
+fn relocate_links(
+    dirs: &BackupDirs,
+    staged: &BTreeMap<(Kind, String), Staged>,
+) -> Result<(), String> {
+    for ((kind, name), entry) in staged {
+        let destination = if *kind == Kind::Oci {
+            dirs.containers.join(name).join("rootfs")
+        } else {
+            dirs.legacy.join(name)
+        };
+        let failed = |e: std::io::Error| format!("rewrite links in {}: {}", name, e);
+        let old = archived_roots(&entry.root, &destination).map_err(failed)?;
+        if old.is_empty() {
+            continue;
+        }
+        rewrite_l2s_targets(&entry.root, &old, &destination).map_err(failed)?;
     }
     Ok(())
 }
