@@ -23,6 +23,22 @@ class ProotLauncherTest {
     }
 
     @Test
+    fun isolatedSessionsPassTheIsolatedFlag() {
+        assertEquals(
+            listOf("/p/pr-cli", "login", "alpine", "--user", "root", "--isolated"),
+            loginArgs("/p/pr-cli", "alpine", "root", true).toList(),
+        )
+    }
+
+    @Test
+    fun ordinarySessionsAreUnchanged() {
+        assertEquals(
+            listOf("/p/pr-cli", "login", "alpine", "--user", "root"),
+            loginArgs("/p/pr-cli", "alpine", "root", false).toList(),
+        )
+    }
+
+    @Test
     fun testBuildEnvVars() {
         val launcher = ProotLauncher(fakeHost)
         
