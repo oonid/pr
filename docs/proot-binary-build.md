@@ -58,7 +58,7 @@ Copied 46 files where termux-proot diverged from upstream. Initially 8 files wer
 
 ### T1.4 — Build system
 
-**build.sh** (427 lines): NDK cross-compilation script that:
+**build.sh**: NDK cross-compilation script that:
 
 1. Downloads NDK r27c if not present
 2. Sets up sysroot per architecture from NDK headers/libs
@@ -77,16 +77,18 @@ statically linked, with debug_info, not stripped — 2.5MB
 
 ### T1.5 — Device testing and TLS fix
 
-**TLS alignment bug**: Android Bionic on ARM64 requires PT_TLS segment alignment >= 64 bytes. The NDK static linker produces only 8-byte alignment. Bionic refuses execution:
+**TLS alignment bug**: Android Bionic on ARM64 requires PT_TLS segment alignment >= 64 bytes. Below that, bionic refuses execution:
 
 ```
 error: executable's TLS segment is underaligned: alignment is 8 (skew 0),
 needs to be at least 64 for ARM64 Bionic
 ```
 
-Check: `check_tls_alignment()` in build.sh reads the PT_TLS `p_align` after the link and stops the build if it is below 64. It patches nothing.
+At API 28, NDK clang uses emulated TLS by default: a `__thread` variable becomes an ordinary `__emutls_v.*` object and adds nothing to the TLS segment. The only real thread-local left is bionic's own (8 bytes, aligned to 8), so the linker aligns the segment to 8.
 
-`src/proot/src/tls-align.c` contains a dummy `__thread` variable included in the link to ensure a TLS segment exists, which gives the segment its 64-byte alignment.
+build.sh compiles proot with `-fno-emulated-tls`. `src/proot/src/tls-align.c` declares a 64-byte `__thread` variable aligned to 64, which then goes into `.tbss`, and the linker emits a PT_TLS segment aligned to 64. The thread-local offsets the linker computes match where bionic places the segment.
+
+Check: `check_tls_alignment()` in build.sh reads the PT_TLS `p_align` after the link and stops the build if it is below 64. Nothing is patched.
 
 ---
 
@@ -99,7 +101,7 @@ These are changes we made beyond what termux-proot provides:
 | `src/proot/src/cli/proot.h` | `VERSION` set to `"5.4.0-pr"` | Project identity |
 | `src/proot/src/extension/ashmem_memfd/ashmem_memfd.c` | Added `#include <string.h>` | NDK clang requires explicit include for memset/memcpy |
 | `src/proot/src/loader/loader-info.awk` | Rewritten: replaced GAWK `strtonum()` with portable hex conversion | NDK build env may not have gawk; Termux provides it but we can't assume it |
-| `src/proot/src/tls-align.c` | New file: dummy TLS variable with 64-byte alignment | Ensures TLS segment exists for post-build alignment patch |
+| `src/proot/src/tls-align.c` | New file: dummy TLS variable with 64-byte alignment | Built with `-fno-emulated-tls`, gives the PT_TLS segment its 64-byte alignment |
 | `src/proot/lib/talloc/replace.h` | New file: standalone stub header | Replaces samba's waf-generated replace.h for cross-compilation |
 
 ---

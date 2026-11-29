@@ -10,7 +10,7 @@ Cross-compiles proot using the Android NDK. Downloads NDK r27c automatically if 
 scripts/build.sh [OPTIONS]
 
 Options:
-  --arch=ARCH      Target: arm64 (default: arm64); arm is rejected, 32-bit proot is not built
+  --arch=ARCH      Target: arm64 or all (same as arm64) (default: arm64); arm is rejected, 32-bit proot is not built
   --ndk-path=PATH  Path to existing NDK (skips download); must be an NDK directory
   --skip-talloc    Use the built libtalloc; stops if its stamp is missing or not current
   --skip-ndk       Do not download the NDK or copy the sysroot; stops if the cached NDK or
@@ -32,14 +32,16 @@ by hand; the script does not.
 ### Quick start
 
 ```bash
-scripts/build.sh --arch=arm64 --skip-ndk --skip-talloc
+scripts/build.sh --arch=arm64
 ```
+
+`--skip-ndk` and `--skip-talloc` are for rebuilds after a full build; on a fresh clone they stop because the NDK and libtalloc are missing.
 
 ### Build pipeline
 
 1. Set up the sysroot from the NDK (API 28). `build/sysroot/<arch>/.toolchain` records the NDK path and clang version; a different NDK or clang recreates the sysroot
 2. Build libtalloc as a static library (from `vendor/samba/`). `libtalloc.a.id` records the toolchain and flags, so a new compiler or flag rebuilds it, not only a newer source file
-3. Build proot with NDK clang (statically linked), with `-ffile-prefix-map` so no build-machine path ends up in the binaries, then strip proot and the loader
+3. Build proot with NDK clang (statically linked), with `-ffile-prefix-map` so no build-machine path ends up in the binaries and `-fno-emulated-tls` so the linker aligns the TLS segment to 64, then strip proot and the loader
 4. Check TLS alignment (Android Bionic requires 64-byte); a lower value stops the build, nothing is patched
 5. Verify binary (ELF, static, correct arch)
 

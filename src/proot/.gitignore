@@ -15,6 +15,9 @@ src/.check_seccomp_filter.res
 src/build.h
 src/care*
 src/loader*
+!src/loader
+src/loader/loader
+src/loader/loader-m32
 src/proot*
 test/*
 !test/*.sh.*

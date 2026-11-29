@@ -325,8 +325,11 @@ in `tracee/mem.c` using GCC inline `__asm()`, integrated directly into memory op
 __attribute__((aligned(64))) __thread char _tls_align_dummy[64] __attribute__((used));
 ```
 
-Forces the TLS block to at least 64-byte alignment. Works around Android/Bionic issues
-where insufficient TLS alignment causes problems with SIMD or atomic operations.
+Gives the executable's TLS segment 64-byte alignment, which Bionic requires on arm64:
+it places the segment after a 64-byte block at the thread pointer and refuses an
+under-aligned segment. This works only with `-fno-emulated-tls`, which `scripts/build.sh`
+passes; with emulated TLS (clang's default below API 29) the variable is not in a TLS
+segment at all. `scripts/build.sh` checks the alignment after linking.
 
 ---
 
