@@ -145,12 +145,16 @@ background with no session running.
 - `remove` ends the container's running session first, as described in section 4.
 - `cancel()` cancels the running operation and does nothing when none runs. The output ends with
   "Cancelled.", with no exit code, and a new operation can start. While `pr-cli` runs,
-  `PrCliCommand` stops it and everything it started: `ProcessRunner` finds `pr-cli` among the
-  app process's children by its exact command line in `/proc` (`android.os.Process.myPid()` is the
-  parent; `java.lang.Process` has no public pid accessor) and its descendants through the
+  `PrCliCommand` stops it and everything it started: `ProcessRunner` takes the pid of `pr-cli`
+  first (`Process.pid()`, or the `pid=` in the process description) and falls back to finding it
+  among the app process's children by its exact command line in `/proc`
+  (`android.os.Process.myPid()` is the parent) only when no pid is available. It finds the
+  descendants through the
   same `/proc` parent links as End's fallback walk (`ProotProcesses`), sends them SIGTERM and
-  destroys `pr-cli`, waits up to 2 s, then SIGKILLs whatever is left and destroys `pr-cli`
-  forcibly. During Remove's wait for a session, cancelling stops the wait and `remove` never runs;
+  destroys `pr-cli`, waits up to 2 s, sends SIGQUIT to each tracer (proot), then SIGKILLs
+  whatever is left, the tracers and `pr-cli` last, and destroys `pr-cli` forcibly. The SIGTERM set
+  also includes every process traced by one of them. A process that had already exited is not
+  signalled. During Remove's wait for a session, cancelling stops the wait and `remove` never runs;
   the session's End keeps going on its own. If `pr-cli` has already exited when the cancel
   arrives, its result stands: the output ends with "Done." or "Exit code: N", not "Cancelled.".
 - A cancelled install cleans up after itself when its alias is known (catalog installs always
@@ -198,16 +202,16 @@ download and cleanup, described under `DistroOperations`.
 |-------|-----------|
 | Open a container with no session | `SessionManager.open` starts the shell; 0 to 1 starts the service and its notification; the screen attaches |
 | Open a container whose session runs | The screen reattaches, shows the current contents, and resizes the session; a screen that showed it before closes |
-| Open a container whose session is ending | Any other screen still on that session closes. The screen shows "Ending the previous session…", waits for that session's exit, then, once the screen is started (not while the app is in the background), opens again and starts a fresh session. If the session has not ended within End's timeout (`ManagedSession.END_TIMEOUT_MS`, 20 s), the screen shows "Couldn't stop the previous session."; Back returns to the list in either state |
+| Open a container whose session is ending | Any other screen still on that session closes. The screen shows "Ending the previous session…", waits for that session's exit, then, once the screen is started (not while the app is in the background), opens again and starts a fresh session. If the session has not ended within End's timeout (`ManagedSession.END_TIMEOUT_MS`, 21 s), the screen shows "Couldn't stop the previous session."; Back returns to the list in either state |
 | Back | Keyboard, then selection, then the prompt. End closes the session; Keep running returns to the list; Cancel stays |
-| End (prompt, "End all", Remove) | SIGTERM and SIGCONT to every process in the session except the login shell (including daemons that left the shell's tree), found as the processes proot traces (`TracerPid:` in `/proc/<pid>/status`; if that cannot be read, the login shell's descendants found by walking `/proc`); if any was signalled, up to 10 s for them to exit or for the session to end, stopping as soon as they have. Then EOF to the shell; after 2 s the login shell is killed (proot's `--kill-on-exit` takes the rest); after 2 s more, every process proot traces (the login shell included; if that cannot be read, every descendant of proot) is SIGKILLed, then proot. Killing proot alone would detach tracees that cannot die yet (a shell in D state) and leave them holding the PTY open. A background program such as the gateway gets SIGTERM to shut down cleanly first. At worst 17.5 s (`ManagedSession.endWorstCaseMs()`): 10 s signal wait + 2 s EOF grace + 2 s kill grace + 2 s wait for the exit code + 0.5 s after killing a shell that left no exit code + 1 s for the `/proc` scans. Remove's wait and the "Ending…" give-up use End's timeout, that worst case plus 2.5 s (20 s) |
+| End (prompt, "End all", Remove) | SIGTERM and SIGCONT to every process in the session except the login shell (including daemons that left the shell's tree), found as the processes proot traces (`TracerPid:` in `/proc/<pid>/status`; if that cannot be read, the login shell's descendants found by walking `/proc`); if any was signalled, up to 10 s for them to exit or for the session to end, stopping as soon as they have. Then EOF to the shell; after 2 s the login shell is killed (proot's `--kill-on-exit` takes the rest); after 2 s more, proot gets SIGQUIT, whose handler SIGKILLs every process it traces, and 0.5 s later, if proot still runs, every process it traces (the login shell included; if that cannot be read, every descendant of proot) is SIGKILLed, then proot; if proot had gone by then, the tracees found before the SIGQUIT are SIGKILLed. Killing proot alone would detach tracees that cannot die yet (a shell in D state) and leave them holding the PTY open. A background program such as the gateway gets SIGTERM to shut down cleanly first. If proot has exited and the PTY is still held after another 2 s, every process in proot's session (never the app or proot) is SIGKILLed and the PTY is closed, so the End finishes; a process that called `setsid` and holds the PTY is in another session, so it escapes that sweep and keeps running untraced. At worst 18.5 s (`ManagedSession.endWorstCaseMs()`): 10 s signal wait + 2 s EOF grace + 2 s kill grace + 0.5 s SIGQUIT wait + 3 s for the last step (2 s wait for the exit code + 0.5 s after killing a shell that left no exit code + 0.5 s SIGQUIT wait, or the 2 s grace if that is longer) + 1 s for the `/proc` scans. Remove's wait and the "Ending…" give-up use End's timeout, that worst case plus 2.5 s (21 s) |
 | Home, or switching apps | No prompt; the session keeps running; the screen stays attached but is not visible |
 | A configuration change recreates the screen (dark mode, theme) | The new screen reattaches to the same session; an ended one still shows "Session ended (exit N)" |
 | Swipe the app away from recents | Screens are destroyed; the foreground service keeps the process, so sessions keep running |
 | The program exits (`exit`, crash) | The session is marked ended with its exit code and no longer counts as running. An attached screen shows "Session ended (exit N)", Back returns without a prompt, and the session is dropped when the screen closes; with no screen attached it is dropped at once. With no visible screen (no screen, or one hidden by Home) a "session ended" notification is posted |
 | "End all" in the notification | Every session ends as with End |
-| Remove a container whose session runs | The output shows "Stopping the <name> session…"; the session is ended first and removal waits up to End's timeout (20 s) for it to stop; if it still runs, removal is cancelled with "Couldn't stop the <name> session; removal cancelled." Cancel during the wait stops it and ends with "Cancelled." without removing anything; the session's End continues. The wait runs in `DistroOperations`, so recreating the list does not lose it |
-| Cancel during an install, remove or test | `pr-cli` and every process it started are stopped (SIGTERM, up to 2 s, then SIGKILL) and the output ends with "Cancelled.". A cancelled install whose container is new and whose alias is known runs `pr-cli remove <alias>` first; a custom install without an alias leaves its partial container for the user to remove. A cancelled remove may leave a half-removed container: run Remove again |
+| Remove a container whose session runs | The output shows "Stopping the <name> session…"; the session is ended first and removal waits up to End's timeout (21 s) for it to stop; if it still runs, removal is cancelled with "Couldn't stop the <name> session; removal cancelled." Cancel during the wait stops it and ends with "Cancelled." without removing anything; the session's End continues. The wait runs in `DistroOperations`, so recreating the list does not lose it |
+| Cancel during an install, remove or test | `pr-cli` and every process it started, including processes traced by them, are stopped (SIGTERM, up to 2 s, SIGQUIT to each proot so that it kills its tracees, then SIGKILL, the root last) and the output ends with "Cancelled.". A cancelled install whose container is new and whose alias is known runs `pr-cli remove <alias>` first; a custom install without an alias leaves its partial container for the user to remove. A cancelled remove may leave a half-removed container: run Remove again |
 | Last running session ends | The wake lock is released, the service stops, the ongoing notification goes away (even if a screen still shows an ended session) |
 | The process is killed (memory, crash, app update) | All sessions end with it; nothing is restored and the service is not restarted |
 | Phone reboot | Nothing restarts (start-at-boot is out of scope) |
@@ -297,7 +301,7 @@ Risks that remain for a 24/7 session, outside the app's control:
 |---------|-----------|
 | Session cannot start (pr-cli missing, PTY fork fails) | The terminal screen shows "Couldn't start alias: reason"; nothing is recorded; the service is not started |
 | The foreground service cannot start | The session runs while the app is open but is not protected; the list shows "Background running unavailable: reason" until a later `startForeground` succeeds; no crash |
-| Reader thread error with no exit code | Before the PTY closes, the reader waits up to 2 s for the exit code; if none arrives, the login shell is killed so that proot's `--kill-on-exit` takes the rest; if proot has not exited 0.5 s later, every tracee is SIGKILLed and then proot |
+| Reader thread error with no exit code | Before the PTY closes, the reader waits up to 2 s for the exit code; if none arrives, the login shell is killed so that proot's `--kill-on-exit` takes the rest; proot gets SIGQUIT first, then 0.5 s are allowed for it to exit; if it still runs, every tracee is SIGKILLed and then proot; if it has gone, the tracees found before the SIGQUIT are SIGKILLed; after the kill, the reader waits another 0.5 s for the exit code |
 | Notification permission denied | Everything works; the notification is hidden; no repeated requests |
 | Reader thread error or PTY hangup | Treated as the session ending; the exit code comes from the reaper |
 | Input or resize for an ended session | Ignored |
@@ -354,7 +358,7 @@ steps, so a missing step fails.
 
 ### Existing suites
 
-proot-engine instrumented tests (8), `pr-cli test alpine` and `pr-cli test ubuntu`, the full
+proot-engine instrumented tests (23), `pr-cli test alpine` and `pr-cli test ubuntu`, the full
 integration suite from an in-app terminal, and the pr-cli host tests (178) stay green.
 
 ### Device lifecycle checks (adb; results recorded in the PR)

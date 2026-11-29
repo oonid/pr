@@ -73,7 +73,8 @@ the native libraries) without starting a shell. Everything is in package
 An app that uses it:
 
 - implements `ProotHost` and `SessionHost` (`sessions`, `notificationIcon`, `openAppIntent()`) in
-  its `Application`, and calls `PrBootstrap(this, this, version).run()` from `onCreate`;
+  its `Application`, and calls `PrBootstrap(this, this, version).run()` from `onCreate`; `run()` returns `false` when
+  a link could not be made (the error is logged, not thrown), and the app logs that;
 - declares the service in its own manifest, with its own `specialUse` subtype text, and the
   permissions `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_SPECIAL_USE`, `WAKE_LOCK` and
   `POST_NOTIFICATIONS`:
@@ -133,23 +134,31 @@ A command session's sink contract:
   application-scoped (for example, a log buffer the `Application` owns), never tied to an
   Activity or a ViewModel.
 
-End timing: End runs four steps, each skipped once the session has exited:
+End timing: End runs five steps, each skipped once the session has exited:
 
 1. SIGTERM, then the signal wait, at most 10 s by default; End waits only when its `/proc` scan
    finds processes to signal, and stops waiting once they have exited;
 2. EOF, then a 2 s grace;
 3. SIGKILL to proot's children (the login shell), then 2 s more;
-4. the force kill of every tracee and proot, with the waits for an exit code (2 s, then 0.5 s
-   after killing a shell that left none).
+4. the force kill: SIGQUIT to proot (its handler SIGKILLs every process it traces), 0.5 s, then,
+   if proot still runs, SIGKILL to every tracee and proot; if proot has gone, SIGKILL to the
+   tracees found before the SIGQUIT; then a 2 s grace for the exit code;
+5. the sweep of proot's session, described next, which runs only when proot has exited (the session
+   has an exit code) but the reader has not returned.
+
+If proot has exited and the PTY is still held when that 2 s grace has passed, End SIGKILLs every
+process in proot's session (never the app or proot) and closes the PTY, so it finishes. A process
+that called `setsid` and holds the slave is not in that session: End finishes and the process
+keeps running, untraced.
 
 `ManagedSession.endWorstCaseMs(signalWaitMs)` adds these up, with 1 s for the `/proc` scans:
-17.5 s with the default wait. A server that needs longer to drain sets its own wait:
+18.5 s with the default wait. A server that needs longer to drain sets its own wait:
 `CommandSessionFactory(host, container, command, sink, binds, signalWaitMs = 65_000)` replaces
 the 10 s for that session only; `signalWaitMs` must be between 1 and 3600000 (one hour). Any wait
 a host does on `Ending`, `end(key)` or `endAll` for a session with its own `signalWaitMs` must use
 `ManagedSession.endTimeoutMs(signalWaitMs)`, the worst case plus 2.5 s of headroom, not
 `ManagedSession.END_TIMEOUT_MS`, which is `endTimeoutMs()` and covers only the default 10 s wait
-(20 s).
+(21 s).
 
 The notification actions are `<package>.action.END_ALL` and `<package>.action.TOGGLE_WAKE`.
 
@@ -227,7 +236,7 @@ After first launch, `PrBootstrap` (`:session-core`, run from `App.onCreate`) pre
 `NativeLinks` makes the two links into the native library directory on every launch. It also
 removes what older builds left: `bin/bash`, `bin/pr-test`, `bin/proot-distro`, `bin/busybox`,
 `bin/bootstrap.sh`, every link in `bin` whose target is `busybox` (the old applet links), and the
-`usr/scripts` directory. When the bootstrap version changes, `PrBootstrap` creates `tmp`, `etc/pr`,
+`usr/scripts` directory. Each link is replaced atomically, through `.<name>.new` and a rename. When the bootstrap version changes, `PrBootstrap` creates `tmp`, `etc/pr`,
 the two `var/lib/pr` directories and `home` with `File.mkdirs()`; if one cannot be created, the
 version is not recorded and the next launch tries again.
 
@@ -447,7 +456,10 @@ line. Terminal sessions and command sessions use a PTY.
 Cancelling a `ProcessRunner` command stops the process it started by pid (the JVM's
 `Process.pid()`, or the `pid=` in Android's `Process[pid=…]` description), not by its command
 line: `pr-cli login` replaces itself with proot, which ignores SIGTERM. The runner sends SIGTERM to
-that process and its descendants, waits, then sends SIGKILL to what is left.
+that process, its descendants and every process traced by them, waits 2 s, sends SIGQUIT to each
+tracer (proot's handler SIGKILLs its tracees, then proot exits through its event loop once they are
+gone), then SIGKILLs what is left, the tracers and the root last. A process that had already exited when the cancel arrived is not
+signalled.
 
 ### Session lifetime and Back
 
@@ -465,7 +477,7 @@ all, Keep CPU awake, and Cancel while a task runs). Design: `docs/design/backgro
 | Home, switching apps, swiping the app away | Keeps running |
 | `exit` in the shell, or the program ends | Ends; with no visible screen (none attached, or hidden by Home), a "session ended" notification is posted |
 | Dark mode, theme, fold or display size change while the terminal is open | The recreated terminal reattaches to the same session, ended or not |
-| End session, or End all in the notification | Ends: SIGTERM and SIGCONT to every process in the session except the login shell (including daemons that left the shell's tree), up to 10 s for them to exit (less once they have), then EOF, then the login shell is killed (proot's `--kill-on-exit` takes the rest); if proot must be killed, every tracee is SIGKILLed first, then proot. At worst about 17.5 s; Remove and "Ending the previous session…" wait up to 20 s for it |
+| End session, or End all in the notification | Ends: SIGTERM and SIGCONT to every process in the session except the login shell (including daemons that left the shell's tree), up to 10 s for them to exit (less once they have), then EOF, then the login shell is killed (proot's `--kill-on-exit` takes the rest); if proot must be killed, it gets SIGQUIT first (it kills its tracees), then every tracee is SIGKILLed, then proot; a process left in proot's session after proot has gone is SIGKILLed too. At worst about 18.5 s; Remove and "Ending the previous session…" wait up to 21 s for it |
 | The terminal emulator, or a command session's output sink, throws on some output | That output is dropped and the first failure is logged; the session keeps reading and running, and ends as usual when the program exits or is ended (a failed PTY read still ends it) |
 | Android kills the process | Every session ends; nothing is restored; a terminal restored from recents says "The <name> session ended when pr was stopped." with a Start a new session button, instead of starting one on its own |
 
@@ -473,7 +485,7 @@ Install, remove and test from the list run in `DistroOperations`, also owned by 
 operation at a time, its output and state in a `StateFlow` that the list only renders, so rotating
 or switching dark mode keeps the output sheet, the busy state and Remove's wait. Remove of a
 container whose session runs shows "Stopping the <name> session…", ends the session and waits up
-to 20 s for it; if it still runs, removal is cancelled with "Couldn't stop the <name> session;
+to 21 s for it; if it still runs, removal is cancelled with "Couldn't stop the <name> session;
 removal cancelled." The list refreshes when an operation finishes.
 
 Both Remove entries (the ⋮ menu item and the Incomplete row's button) ask first. The dialog is
@@ -500,7 +512,7 @@ process anyway, the operation ends with it, and the install marker shows the nam
 While an operation runs, the output sheet offers Cancel (Close is disabled, and Back, swipe-down
 and a scrim tap leave the sheet up). Cancel stops `pr-cli` and every process it started (found
 through `/proc`: `pr-cli` by its command line among the app's children, then its descendants by
-parent links): SIGTERM, up to 2 s, then SIGKILL. The output ends with "Cancelled." During
+parent links, plus every process traced by them): SIGTERM, up to 2 s, SIGQUIT to each proot, then SIGKILL. The output ends with "Cancelled." During
 Remove's wait for a session, Cancel stops the wait and nothing is removed; the session's End
 continues. `pr-cli` creates the container directory first and has no SIGTERM handler, so a
 cancelled install whose alias is known (every catalog install; a custom install with an alias),

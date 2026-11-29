@@ -101,7 +101,7 @@ CI runs `cargo fmt --check` and `cargo clippy -- -D warnings` (pr-cli and the te
 
 ```bash
 cd android && ./gradlew :session-core:testDebugUnitTest :app:testDebugUnitTest :proot-engine:testDebugUnitTest
-# session-core, 208 tests: sessions, tasks, command sessions, terminal binds, Java constructors, End's /proc scan, PrCliCommand, ProcessRunner, bootstrap links
+# session-core, 237 tests: sessions, tasks, command sessions, terminal binds, Java constructors, End's /proc scan, PrCliCommand, ProcessRunner, bootstrap links
 # app, 72 tests: DistroOperations, InstalledContainers, NotificationAccess, RemovePrompt, TerminalKeys, TerminalStart
 # proot-engine, 5 tests: ProotLauncherTest (3), NetworkDnsTest (2)
 ```
@@ -110,9 +110,10 @@ cd android && ./gradlew :session-core:testDebugUnitTest :app:testDebugUnitTest :
 
 ```bash
 cd android && ./gradlew :proot-engine:connectedDebugAndroidTest
-# proot-engine, 16 instrumented tests (5 JVM tests run in CI)
+# proot-engine, 23 instrumented tests (5 JVM tests run in CI)
 ```
 
+- `PtyNativeContractTest.closingASessionSendsNothingToTheProgram` is skipped where `stty raw` is denied (for example the API 30 emulator). AGP's report lists that assumption skip as a failure ("AssumptionViolatedException: stty raw is denied here"); read it as a skip.
 - This runs on every connected device; set `ANDROID_SERIAL` to pick one.
 - On an x86_64 host, run the tests on an x86_64 emulator image with `-PprTestAbis=x86_64`. It builds the PTY library for x86_64 too; without the property the AAR and APK stay arm64-only, so never pass `-PprTestAbis` to a release or AAR build (the app's own arm64 filter keeps x86_64 out of the APK, but the AAR would carry it). arm64 system images do not run on x86_64 hosts. Android 11 (API 30) is the oldest release checked.
 - The emulator needs an x86_64 system image (the `aosp_atd` image for API 30 is enough) and KVM on the host. Create it with `avdmanager` and boot it with `emulator -no-window`.
