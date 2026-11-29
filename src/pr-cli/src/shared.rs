@@ -96,10 +96,17 @@ pub fn write_rootfs_file(
         .ok_or_else(|| format!("no file name in {}", relative))?
         .to_string_lossy()
         .into_owned();
-    let mode = mode.unwrap_or_else(|| match std::fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_file() => (meta.permissions().mode() & 0o7777) | 0o600,
-        _ => 0o644,
-    });
+    let mode = match mode {
+        Some(mode) => mode,
+        None => {
+            let current =
+                crate::oci::resolve_in_root(rootfs, std::path::Path::new(relative), true)?;
+            match std::fs::symlink_metadata(&current) {
+                Ok(meta) if meta.is_file() => (meta.permissions().mode() & 0o7777) | 0o600,
+                _ => 0o644,
+            }
+        }
+    };
     let tmp = path.with_file_name(format!(".{}.pr-cli.{}", file_name, std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     let write = || -> std::io::Result<()> {
@@ -668,6 +675,66 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn rewriting_a_link_to_a_directory_uses_the_default_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("pr-cli-link-to-dir-mode-{}", nanos));
+        let rootfs = tmp.join("rootfs");
+        fs::create_dir_all(rootfs.join("etc")).expect("create etc");
+        fs::create_dir_all(rootfs.join("srv")).expect("create srv");
+        fs::set_permissions(rootfs.join("srv"), fs::Permissions::from_mode(0o750)).expect("chmod");
+        std::os::unix::fs::symlink("/srv", rootfs.join("etc/motd")).expect("symlink motd");
+
+        write_rootfs_file(&rootfs, "etc/motd", "hello\n", None).expect("write motd");
+
+        let meta = fs::symlink_metadata(rootfs.join("etc/motd")).expect("stat motd");
+        assert!(meta.is_file());
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o644);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rewriting_a_hard_linked_shadow_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("pr-cli-l2s-shadow-mode-{}", nanos));
+        let rootfs = tmp.join("rootfs");
+        fs::create_dir_all(rootfs.join("etc")).expect("create etc");
+        let shadow = rootfs.join("etc/shadow");
+        fs::write(&shadow, "root:*:19000:0:99999:7:::\n").expect("seed shadow");
+        fs::set_permissions(&shadow, fs::Permissions::from_mode(0o640)).expect("chmod");
+        crate::oci::link_inside_root(
+            &rootfs,
+            Path::new("etc/shadow-"),
+            Path::new("etc/shadow"),
+            true,
+        )
+        .expect("link shadow-");
+        assert!(fs::symlink_metadata(&shadow)
+            .expect("stat shadow")
+            .file_type()
+            .is_symlink());
+
+        write_rootfs_file(&rootfs, "etc/shadow", "root:*:19000::::::\n", None)
+            .expect("write shadow");
+
+        let meta = fs::symlink_metadata(&shadow).expect("stat shadow");
+        assert!(meta.is_file());
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o640);
+        assert_eq!(
+            fs::read_to_string(&shadow).expect("read shadow"),
+            "root:*:19000::::::\n"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
 
     fn nameservers(contents: &str) -> Vec<&str> {
         contents

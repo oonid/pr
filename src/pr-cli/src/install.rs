@@ -15,7 +15,7 @@ use crate::install_marker::{pending_install, ContainerLock, InstallMarker, Pendi
 use crate::install_model::{write_oci_install_metadata, OciInstallMetadata};
 use crate::oci::{
     apply_layer_blob, blob_matches_digest, blob_path, blob_url, fetch_bearer_token, in_store,
-    link_inside_root, parse_bearer_challenge, resolve_in_root, sanitize_layer_path,
+    link_inside_root, parse_bearer_challenge, request_error, resolve_in_root, sanitize_layer_path,
     select_manifest_descriptor, OciDescriptor, OciManifest, OciPlatform,
     DOCKER_MANIFEST_LIST_MEDIA_TYPE, DOCKER_MANIFEST_MEDIA_TYPE, OCI_IMAGE_INDEX_MEDIA_TYPE,
     OCI_IMAGE_MANIFEST_MEDIA_TYPE,
@@ -367,7 +367,7 @@ async fn fetch_manifest_json(
         let response = request
             .send()
             .await
-            .map_err(|e| format!("request OCI manifest {}: {}", url, e))?;
+            .map_err(|e| format!("request OCI manifest {}: {}", url, request_error(&e)))?;
 
         if response.status() == reqwest::StatusCode::UNAUTHORIZED && bearer_token.is_none() {
             let challenge_header = response
@@ -403,7 +403,7 @@ async fn fetch_manifest_json(
         let bytes = response
             .bytes()
             .await
-            .map_err(|e| format!("read OCI manifest {}: {}", url, e))?;
+            .map_err(|e| format!("read OCI manifest {}: {}", url, request_error(&e)))?;
         if let Some(digest) = expected_digest {
             if !crate::oci::bytes_match_digest(&bytes, digest)? {
                 return Err(format!(
@@ -441,7 +441,7 @@ async fn fetch_image_config(
         let mut response = request
             .send()
             .await
-            .map_err(|e| format!("request OCI image config {}: {}", url, e))?;
+            .map_err(|e| format!("request OCI image config {}: {}", url, request_error(&e)))?;
 
         if !response.status().is_success() {
             match crate::oci::status_failure(url, &response) {
@@ -464,7 +464,7 @@ async fn fetch_image_config(
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|e| format!("read OCI image config {}: {}", url, e))?
+            .map_err(|e| format!("read OCI image config {}: {}", url, request_error(&e)))?
         {
             if bytes.len() + chunk.len() > MAX_IMAGE_CONFIG_BYTES {
                 return Err(too_large());
@@ -1081,7 +1081,7 @@ async fn fetch_archive(
     use futures_util::StreamExt;
 
     let resp = client.get(url).send().await.map_err(|e| {
-        let mut msg = format!("HTTP request failed: {}", e);
+        let mut msg = format!("HTTP request failed: {}", request_error(&e));
         let mut source: Option<&dyn Error> = e.source();
         while let Some(err) = source {
             msg.push_str(&format!("\n  caused by: {}", err));
@@ -1099,7 +1099,8 @@ async fn fetch_archive(
     let mut downloaded: u64 = 0;
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| Failure::Retry(format!("read chunk: {}", e)))?;
+        let chunk =
+            chunk.map_err(|e| Failure::Retry(format!("read chunk: {}", request_error(&e))))?;
         file.write_all(&chunk)
             .map_err(|e| Failure::Fatal(format!("write chunk: {}", e)))?;
         downloaded += chunk.len() as u64;
@@ -1715,7 +1716,7 @@ pub fn command_install(
             msg_status("Using cached rootfs archive...");
         } else {
             msg_status("Downloading rootfs archive...");
-            msg_status(&format!("URL: {}", tarball_url));
+            msg_status(&format!("URL: {}", crate::oci::redact_url(&tarball_url)));
             println!();
             if let Err(e) = download_file(&tarball_url, &archive_path, 3) {
                 println!();
@@ -2211,6 +2212,94 @@ mod tests {
             started.elapsed()
         );
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn secret_url(base: &str) -> String {
+        format!(
+            "{}/rootfs.tar.xz?token=secret#secret",
+            base.replacen("http://", "http://user:secret@", 1)
+        )
+    }
+
+    #[test]
+    fn a_failed_download_never_shows_the_url_secret() {
+        use crate::test_http::*;
+        let tmp = unique_temp_dir("pr-cli-download-secret");
+        fs::create_dir_all(&tmp).expect("tmp");
+        let missing = serve(vec![status("404 Not Found")]);
+
+        let err = download_file_with(
+            &secret_url(&missing.base),
+            &tmp.join("rootfs.tar.xz"),
+            quick_retry(1),
+        )
+        .expect_err("404");
+        assert!(!err.contains("secret"), "{}", err);
+        assert!(err.contains("/rootfs.tar.xz"), "{}", err);
+
+        let client = crate::oci::http_client("pr-cli/0.1", std::time::Duration::from_secs(5))
+            .expect("client");
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let body = archive_body();
+        let failing = serve(vec![status("500 Internal Server Error")]);
+        let cut = serve(vec![Step::Truncated {
+            body: body.clone(),
+            sent: body.len() / 2,
+        }]);
+        let redirected = serve(vec![redirect(&secret_url(&closed_base()))]);
+        for (url, names_the_file) in [
+            (secret_url(&failing.base), true),
+            (secret_url(&cut.base), false),
+            (secret_url(&closed_base()), true),
+            (format!("{}/rootfs.tar.xz", redirected.base), true),
+        ] {
+            let message = match rt.block_on(fetch_archive(&client, &url, &tmp.join("partial"))) {
+                Ok(()) => panic!("{} downloaded", url),
+                Err(crate::oci::Failure::Retry(m))
+                | Err(crate::oci::Failure::Fatal(m))
+                | Err(crate::oci::Failure::Unauthorized(m)) => m,
+            };
+            assert!(!message.contains("secret"), "{}", message);
+            assert_eq!(
+                message.contains("/rootfs.tar.xz"),
+                names_the_file,
+                "{}",
+                message
+            );
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_failed_registry_request_never_shows_the_redirect_secret() {
+        use crate::test_http::*;
+        let client = crate::oci::http_client("pr-cli/0.1", std::time::Duration::from_secs(5))
+            .expect("client");
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let manifest = serve(vec![redirect(&secret_url(&closed_base()))]);
+        let config = serve(vec![redirect(&secret_url(&closed_base()))]);
+
+        let err = rt
+            .block_on(fetch_manifest_json(
+                &client,
+                &format!("{}/v2/x/manifests/latest", manifest.base),
+                None,
+            ))
+            .map(|_| ())
+            .expect_err("manifest fails");
+        assert!(!err.contains("secret"), "{}", err);
+
+        let mut token = None;
+        let err = rt
+            .block_on(fetch_image_config(
+                &client,
+                &format!("{}/v2/x/blobs/sha256:c", config.base),
+                "sha256:c",
+                &mut token,
+            ))
+            .map(|_| ())
+            .expect_err("config fails");
+        assert!(!err.contains("secret"), "{}", err);
     }
 
     #[test]
@@ -3022,6 +3111,33 @@ mod tests {
         assert_eq!(fs::read_dir(&outside).expect("read outside").count(), 0);
         let rerooted = rootfs.join(outside.strip_prefix("/").unwrap());
         assert!(rerooted.join(".loadavg").is_file());
+        let _ = fs::remove_dir_all(tmp_dir);
+    }
+
+    #[test]
+    fn install_keeps_a_hard_linked_passwd() {
+        let tmp_dir = unique_temp_dir("pr-cli-write-config-l2s-passwd");
+        let rootfs = tmp_dir.join("rootfs");
+        fs::create_dir_all(rootfs.join("etc")).expect("create etc");
+        fs::write(rootfs.join("etc/passwd"), "root:x:0:0:root:/root:/bin/sh\n")
+            .expect("seed passwd");
+        crate::oci::link_inside_root(
+            &rootfs,
+            Path::new("etc/passwd-"),
+            Path::new("etc/passwd"),
+            true,
+        )
+        .expect("link passwd-");
+
+        write_config_files(rootfs.to_str().expect("path"), None).expect("write config");
+
+        let passwd = fs::read_to_string(rootfs.join("etc/passwd")).expect("read passwd");
+        assert!(
+            passwd.starts_with("root:x:0:0:root:/root:/bin/sh\n"),
+            "{}",
+            passwd
+        );
+        assert!(passwd.contains("\naid_"), "{}", passwd);
         let _ = fs::remove_dir_all(tmp_dir);
     }
 
