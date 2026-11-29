@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use libc;
 
 use crate::backup::{restore_backup, write_backup, BackupDirs};
-use crate::install_marker::{has_marker, InstallMarker};
+use crate::install_marker::{has_marker, ContainerLock, InstallMarker, BUSY};
 use crate::install_model::load_oci_install_metadata;
 use crate::plugin::{load_plugins, DistroPlugin};
 use crate::shared::{
@@ -276,6 +276,14 @@ fn render_override_plugin(plugin: &DistroPlugin, alias: &str) -> String {
 }
 
 pub fn command_backup(distro_name: &str, output_path: Option<&str>) -> Result<(), String> {
+    backup_with(distro_name, output_path, write_backup)
+}
+
+fn backup_with(
+    distro_name: &str,
+    output_path: Option<&str>,
+    write: impl FnOnce(&Path, &[(PathBuf, PathBuf)]) -> Result<usize, String>,
+) -> Result<(), String> {
     let plugins_dir = get_plugins_dir();
     let Some((rootfs, source_type)) = resolve_installed_rootfs(distro_name) else {
         println!();
@@ -310,6 +318,39 @@ pub fn command_backup(distro_name: &str, output_path: Option<&str>) -> Result<()
         return Err("output exists".to_string());
     }
 
+    let container = match source_type {
+        InstalledSourceType::Legacy => PathBuf::from(&rootfs),
+        InstalledSourceType::Oci => PathBuf::from(get_oci_container_dir(distro_name)),
+    };
+    if writes_inside(Path::new(&output), &container) {
+        msg_error(&format!(
+            "cannot write the backup to '{}' because it is inside the container being backed up.",
+            output
+        ));
+        return Err("output inside container".to_string());
+    }
+
+    let lock = match ContainerLock::shared(&container) {
+        Err(e) if e == BUSY => {
+            msg_error(&format!(
+                "'{}' is busy: an install, removal, rename or restore is running; try again once it finishes.",
+                distro_name
+            ));
+            return Err(e);
+        }
+        locked => locked?,
+    };
+    if lock.is_none()
+        || has_marker(Path::new(&container_parent_dir(source_type)), distro_name)
+        || !Path::new(&rootfs).is_dir()
+    {
+        msg_error(&format!(
+            "'{}' changed while backup waited; check it with: pr-cli list",
+            distro_name
+        ));
+        return Err("changed meanwhile".to_string());
+    }
+
     msg_status(&format!("Backing up {}...", display_name));
     msg_status(&format!("Tarball will be written to '{}'.", output));
 
@@ -335,19 +376,51 @@ pub fn command_backup(distro_name: &str, output_path: Option<&str>) -> Result<()
         ));
     } else {
         msg_status("Archiving the OCI container directory...");
-        members.push((
-            Path::new("containers").join(distro_name),
-            PathBuf::from(get_oci_container_dir(distro_name)),
-        ));
+        members.push((Path::new("containers").join(distro_name), container));
     }
 
-    if let Err(e) = write_backup(Path::new(&output), &members) {
-        msg_error("Backup failed.");
-        return Err(e);
-    }
+    let written = write(Path::new(&output), &members);
+    drop(lock);
+    let skipped = match written {
+        Ok(skipped) => skipped,
+        Err(e) => {
+            msg_error("Backup failed.");
+            return Err(e);
+        }
+    };
 
-    msg_status("Finished.");
+    msg_status(&finished_message(skipped));
     Ok(())
+}
+
+fn writes_inside(output: &Path, container: &Path) -> bool {
+    let Some(dir) = std::path::absolute(output)
+        .ok()
+        .and_then(|path| path.parent().and_then(|dir| fs::canonicalize(dir).ok()))
+    else {
+        return false;
+    };
+    let mut roots = rootfs_spellings(container);
+    if let Ok(real) = fs::canonicalize(container) {
+        roots.extend(rootfs_spellings(&real));
+    }
+    roots.iter().any(|root| dir.starts_with(root))
+}
+
+fn finished_message(skipped: usize) -> String {
+    if skipped == 0 {
+        "Finished.".to_string()
+    } else {
+        let (noun, verb) = if skipped == 1 {
+            ("entry", "was")
+        } else {
+            ("entries", "were")
+        };
+        format!(
+            "Finished. Skipped {} {} that {} removed during the backup.",
+            skipped, noun, verb
+        )
+    }
 }
 
 pub fn command_restore(tarball_path: &str) -> Result<(), String> {
@@ -1437,6 +1510,121 @@ mod tests {
         ] {
             assert_eq!(pending_install(&parent, name), None, "{}", name);
         }
+    }
+
+    #[test]
+    fn an_output_inside_the_rootfs_is_refused() {
+        let env = TestPrefix::new("pr-cli-backup-inside");
+        seed_rootfs(&env.legacy().join("deb"));
+        seed_rootfs(&env.containers().join("box/rootfs"));
+        std::os::unix::fs::symlink(env.legacy().join("deb/usr"), env.base.join("via"))
+            .expect("symlink");
+
+        for (name, output) in [
+            ("deb", env.legacy().join("deb/out.tar.xz")),
+            ("deb", env.base.join("via/lib/out.tar.xz")),
+            ("box", env.containers().join("box/rootfs/out.tar.xz")),
+            ("box", env.containers().join("box/out.tar.xz")),
+        ] {
+            assert_eq!(
+                command_backup(name, Some(output.to_str().unwrap())),
+                Err("output inside container".to_string()),
+                "{}",
+                output.display()
+            );
+            assert!(!output.exists(), "{}", output.display());
+        }
+
+        let beside = env.legacy().join("deb.tar.xz");
+        command_backup("deb", Some(beside.to_str().unwrap())).expect("backup beside");
+        assert!(beside.is_file());
+    }
+
+    fn hold_lock(dir: &Path, operation: libc::c_int) -> fs::File {
+        use std::os::unix::io::AsRawFd;
+        let file = fs::File::open(dir).expect("open dir");
+        assert_eq!(
+            unsafe { libc::flock(file.as_raw_fd(), operation | libc::LOCK_NB) },
+            0
+        );
+        file
+    }
+
+    #[test]
+    fn a_killed_backup_leaves_no_marker() {
+        let env = TestPrefix::new("pr-cli-backup-killed");
+        seed_rootfs(&env.legacy().join("deb"));
+        seed_rootfs(&env.containers().join("box/rootfs"));
+
+        for (parent, name) in [(env.legacy(), "deb"), (env.containers(), "box")] {
+            let output = env.base.join(format!("{}.tar", name));
+            let mut seen = None;
+            let result = backup_with(name, Some(output.to_str().unwrap()), |_, _| {
+                seen = Some(has_marker(&parent, name));
+                Err("killed".to_string())
+            });
+
+            assert_eq!(result, Err("killed".to_string()), "{}", name);
+            assert_eq!(seen, Some(false), "{}", name);
+            assert!(!has_marker(&parent, name), "{}", name);
+            assert!(resolve_installed_rootfs(name).is_some(), "{}", name);
+        }
+    }
+
+    #[test]
+    fn backup_refuses_while_a_remove_holds_the_lock() {
+        let env = TestPrefix::new("pr-cli-backup-remove-lock");
+        seed_rootfs(&env.legacy().join("deb"));
+        seed_rootfs(&env.containers().join("box/rootfs"));
+
+        for (name, dir) in [
+            ("deb", env.legacy().join("deb")),
+            ("box", env.containers().join("box")),
+        ] {
+            let output = env.base.join(format!("{}.tar", name));
+            let remove = hold_lock(&dir, libc::LOCK_EX);
+            assert_eq!(
+                command_backup(name, Some(output.to_str().unwrap())),
+                Err(BUSY.to_string()),
+                "{}",
+                name
+            );
+            assert!(!output.exists(), "{}", name);
+            drop(remove);
+            command_backup(name, Some(output.to_str().unwrap())).expect("backup");
+            assert!(output.is_file(), "{}", name);
+        }
+    }
+
+    #[test]
+    fn two_backups_can_run_together() {
+        let env = TestPrefix::new("pr-cli-backup-two");
+        seed_rootfs(&env.containers().join("box/rootfs"));
+        let first = env.base.join("first.tar");
+        let second = env.base.join("second.tar");
+        let mut inner = None;
+
+        backup_with("box", Some(first.to_str().unwrap()), |path, members| {
+            inner = Some(command_backup("box", Some(second.to_str().unwrap())));
+            write_backup(path, members)
+        })
+        .expect("first backup");
+
+        assert_eq!(inner, Some(Ok(())));
+        assert!(first.is_file() && second.is_file());
+    }
+
+    #[test]
+    fn the_summary_counts_skipped_files() {
+        assert_eq!(finished_message(0), "Finished.");
+        assert_eq!(
+            finished_message(1),
+            "Finished. Skipped 1 entry that was removed during the backup."
+        );
+        assert_eq!(
+            finished_message(3),
+            "Finished. Skipped 3 entries that were removed during the backup."
+        );
     }
 
     #[test]
