@@ -71,6 +71,8 @@ impl InstallMarker {
     }
 }
 
+pub const BACKUP_RUNNING: &str = "backup running";
+
 pub struct ContainerLock {
     _file: File,
 }
@@ -78,6 +80,19 @@ pub struct ContainerLock {
 impl ContainerLock {
     pub fn shared(dir: &Path) -> Result<Option<Self>, String> {
         lock_container(dir, libc::LOCK_SH)
+    }
+
+    pub fn exclusive(dir: &Path, name: &str) -> Result<Option<Self>, String> {
+        lock_container(dir, libc::LOCK_EX).map_err(|e| {
+            if e != BUSY {
+                return e;
+            }
+            crate::shared::msg_error(&format!(
+                "a backup of '{}' is running; try again once it finishes.",
+                name
+            ));
+            BACKUP_RUNNING.to_string()
+        })
     }
 }
 
