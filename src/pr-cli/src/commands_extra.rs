@@ -1986,6 +1986,23 @@ mod tests {
     }
 
     #[test]
+    fn remove_handles_a_container_directory_without_owner_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let env = TestPrefix::new("pr-cli-remove-no-owner-read");
+        let dir = env.legacy().join("deb");
+        seed_rootfs(&dir);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).expect("chmod");
+
+        let result = command_remove("deb", false);
+
+        if dir.exists() {
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+        assert_eq!(result, Ok(()));
+        assert!(!dir.exists());
+    }
+
+    #[test]
     fn backup_refuses_while_a_remove_holds_the_lock() {
         let env = TestPrefix::new("pr-cli-backup-remove-lock");
         seed_rootfs(&env.legacy().join("deb"));
