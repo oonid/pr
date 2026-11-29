@@ -362,14 +362,41 @@ pub(crate) async fn fetch_bearer_token(
 
 pub(crate) fn parse_bearer_challenge(header: &str) -> Option<BearerChallenge> {
     let header = header.trim();
-    let rest = header.strip_prefix("Bearer ")?;
+    let (scheme, rest) = header.split_once(char::is_whitespace)?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
     let mut realm = None;
     let mut service = None;
     let mut scope = None;
 
-    for part in rest.split(',') {
-        let (key, value) = part.trim().split_once('=')?;
-        let value = value.trim().trim_matches('"').to_string();
+    let mut chars = rest.chars().peekable();
+    loop {
+        while chars.next_if(|c| c.is_whitespace() || *c == ',').is_some() {}
+        if chars.peek().is_none() {
+            break;
+        }
+        let mut key = String::new();
+        while let Some(c) = chars.next_if(|c| *c != '=') {
+            key.push(c);
+        }
+        chars.next()?;
+        let mut value = String::new();
+        while chars.next_if(|c| c.is_whitespace()).is_some() {}
+        if chars.next_if_eq(&'"').is_some() {
+            loop {
+                match chars.next()? {
+                    '"' => break,
+                    '\\' => value.push(chars.next()?),
+                    c => value.push(c),
+                }
+            }
+        } else {
+            while let Some(c) = chars.next_if(|c| *c != ',') {
+                value.push(c);
+            }
+            value = value.trim().to_string();
+        }
         match key.trim() {
             "realm" => realm = Some(value),
             "service" => service = Some(value),
@@ -441,6 +468,32 @@ pub(crate) fn http_client(
         .map_err(|e| format!("create HTTP client: {}", e))
 }
 
+pub(crate) async fn with_retry<T, F, Fut>(retry: Retry, mut attempt_once: F) -> Result<T, Failure>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, Failure>>,
+{
+    let mut delay = retry.first_delay;
+    let mut attempt = 1;
+    loop {
+        match attempt_once().await {
+            Err(Failure::Retry(e)) if attempt < retry.attempts => {
+                crate::shared::msg_status(&format!(
+                    "{}; retry {}/{} in {}s",
+                    e,
+                    attempt,
+                    retry.attempts - 1,
+                    delay.as_secs()
+                ));
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(std::time::Duration::from_secs(60));
+                attempt += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
 pub async fn download_layer(
     url: &str,
     destination: &Path,
@@ -455,13 +508,14 @@ pub async fn download_layer(
     }
     let client = http_client("pr-cli-oci/0.1", retry.stall)?;
     let partial = partial_blob_path(destination);
-    let mut delay = retry.first_delay;
-    let mut attempt = 1;
     let mut refreshed = false;
 
     let result = loop {
-        match download_to_partial(&client, url, &partial, &expected_sha256, token.as_deref()).await
-        {
+        let attempt = with_retry(retry, || {
+            download_to_partial(&client, url, &partial, &expected_sha256, token.as_deref())
+        })
+        .await;
+        match attempt {
             Ok(()) => {
                 break fs::rename(&partial, destination).map_err(|e| {
                     format!(
@@ -477,7 +531,8 @@ pub async fn download_layer(
                 let Some(challenge) = parse_bearer_challenge(&header) else {
                     break Err(format!(
                         "download blob {}: unsupported challenge {}",
-                        url, header
+                        redact_url(url),
+                        header
                     ));
                 };
                 match fetch_bearer_token(&client, &challenge).await {
@@ -486,22 +541,12 @@ pub async fn download_layer(
                 }
             }
             Err(Failure::Unauthorized(_)) => {
-                break Err(format!("download blob {} failed with HTTP 401", url));
-            }
-            Err(Failure::Fatal(e)) => break Err(e),
-            Err(Failure::Retry(e)) if attempt < retry.attempts => {
-                crate::shared::msg_status(&format!(
-                    "{}; retry {}/{} in {}s",
-                    e,
-                    attempt,
-                    retry.attempts - 1,
-                    delay.as_secs()
+                break Err(format!(
+                    "download blob {} failed with HTTP 401",
+                    redact_url(url)
                 ));
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(std::time::Duration::from_secs(60));
-                attempt += 1;
             }
-            Err(Failure::Retry(e)) => break Err(e),
+            Err(Failure::Fatal(e)) | Err(Failure::Retry(e)) => break Err(e),
         }
     };
     if result.is_err() {
@@ -553,6 +598,7 @@ async fn download_to_partial(
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
 
+    let shown = redact_url(url);
     let mut request = client.get(url);
     if let Some(token) = bearer_token {
         request = request.header(reqwest::header::AUTHORIZATION, format!("Bearer {}", token));
@@ -560,7 +606,7 @@ async fn download_to_partial(
     let response = request
         .send()
         .await
-        .map_err(|e| Failure::Retry(format!("download blob {}: {}", url, request_error(&e))))?;
+        .map_err(|e| Failure::Retry(format!("download blob {}: {}", shown, request_error(&e))))?;
     if !response.status().is_success() {
         return Err(status_failure(url, &response));
     }
@@ -575,7 +621,7 @@ async fn download_to_partial(
     let mut stream = response.bytes_stream();
     while let Some(next) = stream.next().await {
         let chunk = next.map_err(|e| {
-            Failure::Retry(format!("read blob stream {}: {}", url, request_error(&e)))
+            Failure::Retry(format!("read blob stream {}: {}", shown, request_error(&e)))
         })?;
         hasher.update(&chunk);
         file.write_all(&chunk)
@@ -588,7 +634,7 @@ async fn download_to_partial(
     if actual_sha256 != expected_sha256 {
         return Err(Failure::Retry(format!(
             "digest mismatch for {}: expected sha256:{}, got sha256:{}",
-            url, expected_sha256, actual_sha256
+            shown, expected_sha256, actual_sha256
         )));
     }
     Ok(())
@@ -2754,6 +2800,55 @@ mod tests {
     }
 
     #[test]
+    fn a_quoted_scope_with_a_comma_is_parsed() {
+        let challenge = parse_bearer_challenge(
+            r#"Bearer realm="https://auth.example/token",service="reg",scope="repository:a/b:pull,push""#,
+        )
+        .expect("challenge");
+
+        assert_eq!(challenge.realm, "https://auth.example/token");
+        assert_eq!(challenge.service.as_deref(), Some("reg"));
+        assert_eq!(challenge.scope.as_deref(), Some("repository:a/b:pull,push"));
+    }
+
+    #[test]
+    fn an_escaped_quote_inside_a_parameter_is_kept() {
+        let challenge = parse_bearer_challenge(r#"Bearer realm="https://a/t", service="r\"eg""#)
+            .expect("challenge");
+
+        assert_eq!(challenge.service.as_deref(), Some(r#"r"eg"#));
+    }
+
+    #[test]
+    fn the_bearer_scheme_is_case_insensitive() {
+        for header in [
+            r#"bearer realm="https://a/t""#,
+            r#"BEARER   realm="https://a/t""#,
+        ] {
+            let challenge = parse_bearer_challenge(header).expect(header);
+            assert_eq!(challenge.realm, "https://a/t");
+        }
+    }
+
+    #[test]
+    fn a_challenge_for_another_scheme_is_refused() {
+        assert!(parse_bearer_challenge(r#"Basic realm="https://a/t""#).is_none());
+        assert!(parse_bearer_challenge(r#"Bearerx realm="https://a/t""#).is_none());
+    }
+
+    #[test]
+    fn unquoted_parameters_and_unknown_keys_are_accepted() {
+        let challenge = parse_bearer_challenge(
+            r#"Bearer error=invalid_token, realm="https://a/t", service=reg"#,
+        )
+        .expect("challenge");
+
+        assert_eq!(challenge.realm, "https://a/t");
+        assert_eq!(challenge.service.as_deref(), Some("reg"));
+        assert_eq!(challenge.scope, None);
+    }
+
+    #[test]
     fn a_layer_download_retries_a_server_error() {
         use crate::test_http::*;
         let body = test_body();
@@ -2856,6 +2951,84 @@ mod tests {
                 Some("Bearer fresh".to_string())
             ]
         );
+    }
+
+    #[test]
+    fn a_failed_layer_download_never_shows_the_url_secret() {
+        use crate::test_http::*;
+        let body = test_body();
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let tmp = unique_tmp_dir("oci-layer-secret");
+        let cases = vec![
+            (ok(&body), sha256_digest(b"other")),
+            (
+                Step::Truncated {
+                    body: body.clone(),
+                    sent: body.len() / 2,
+                },
+                sha256_digest(&body),
+            ),
+        ];
+        for (step, digest) in cases {
+            let server = serve(vec![step]);
+            let url = format!("{}/blob?token=secret", server.base);
+            let err = rt
+                .block_on(download_layer(
+                    &url,
+                    &tmp.join("b"),
+                    &digest,
+                    &mut None,
+                    quick(1),
+                ))
+                .expect_err("fails");
+            assert!(!err.contains("secret"), "{}", err);
+            assert!(err.contains("/blob"), "{}", err);
+        }
+        let url = format!("{}/blob?token=secret", closed_base());
+        let err = rt
+            .block_on(download_layer(
+                &url,
+                &tmp.join("b"),
+                &sha256_digest(&body),
+                &mut None,
+                quick(1),
+            ))
+            .expect_err("refused");
+        assert!(!err.contains("secret"), "{}", err);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn whitespace_around_equals_in_a_challenge_is_allowed() {
+        let challenge = parse_bearer_challenge(r#"Bearer realm = "https://a/t" , service =reg"#)
+            .expect("challenge");
+
+        assert_eq!(challenge.realm, "https://a/t");
+        assert_eq!(challenge.service.as_deref(), Some("reg"));
+    }
+
+    #[test]
+    fn a_layer_download_refreshes_its_token_only_once() {
+        use crate::test_http::*;
+        let body = test_body();
+        let auth = serve(vec![
+            ok(br#"{"token":"fresh"}"#),
+            ok(br#"{"token":"again"}"#),
+        ]);
+        let challenge = format!("Bearer realm=\"{}/token\"", auth.base);
+        let denied = || Step::Reply {
+            status: "401 Unauthorized",
+            headers: vec![("WWW-Authenticate".to_string(), challenge.clone())],
+            body: Vec::new(),
+        };
+        let registry = serve(vec![denied(), denied(), ok(&body)]);
+
+        let (result, _) = fetch_layer(&registry.base, &body, &mut None, quick(3));
+
+        let err = result.expect_err("a second 401 is final");
+        assert!(err.contains("HTTP 401"), "{}", err);
+        assert_eq!(registry.requests().len(), 2);
+        assert_eq!(auth.requests().len(), 1);
     }
 
     #[test]

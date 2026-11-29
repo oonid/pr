@@ -661,6 +661,7 @@ mod tests {
             comment: None,
             tarballs: std::collections::HashMap::new(),
             has_setup: false,
+            tarball_strip: None,
         };
         let listed = supported_distributions(&[plugin]);
         assert!(listed.contains(&("Debian (stable)".to_string(), "debian".to_string())));
