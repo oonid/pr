@@ -51,6 +51,8 @@ class ProotProcesses(private val proc: ProcFs = SystemProcFs) {
     fun forceKillTargets(proot: Int): List<Int> =
         forceKillTargets(proot, statuses()) { descendantsOf(listOf(proot)) }
 
+    fun sessionMembers(sid: Int): List<Int> = proc.pids().filter { proc.stat(it)?.let(::sessionId) == sid }
+
     fun children(parent: Int, commandLine: List<String>): List<Int> =
         childrenOf(parent).filter { proc.cmdline(it)?.removeSuffix("\u0000")?.split('\u0000') == commandLine }
 

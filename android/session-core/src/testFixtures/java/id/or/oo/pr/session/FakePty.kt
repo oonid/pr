@@ -28,6 +28,8 @@ class FakePty : Pty {
     @Volatile var ignoresKill = false
     @Volatile var forceKillLeavesNoExitCode = false
     @Volatile var forceKillTakesMs = 0L
+    @Volatile var terminalHeld = false
+    @Volatile var survivors: Set<Int> = emptySet()
     @Volatile var eofSent = false
     @Volatile var killed = false
     @Volatile var forceKilled = false
@@ -111,12 +113,22 @@ class FakePty : Pty {
         record("forceKill")
         forceKilled = true
         Thread.sleep(forceKillTakesMs)
-        if (forceKillLeavesNoExitCode) chunks.put(end) else exit(137)
+        when {
+            terminalHeld -> exitCode = exitCode ?: 137
+            forceKillLeavesNoExitCode -> chunks.put(end)
+            else -> exit(137)
+        }
+    }
+
+    override fun killSurvivors(): Set<Int> {
+        record("killSurvivors")
+        return survivors
     }
 
     override fun close() {
         record("close")
         closed = true
+        chunks.put(end)
         onClose()
     }
 }

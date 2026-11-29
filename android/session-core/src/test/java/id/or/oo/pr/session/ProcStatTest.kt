@@ -17,6 +17,13 @@ class ProcStatTest {
     }
 
     @Test
+    fun readsTheSessionIdAfterTheCommandName() {
+        assertEquals(1790, sessionId("1804 (sh) S 1794 1804 1790 34816 1804 4194560 900"))
+        assertEquals(42, sessionId("43 (a (b) c) R 7 43 42 0 -1 4194304"))
+        assertNull(sessionId("garbage"))
+    }
+
+    @Test
     fun rejectsAMalformedLine() {
         assertNull(parentPid("garbage"))
     }

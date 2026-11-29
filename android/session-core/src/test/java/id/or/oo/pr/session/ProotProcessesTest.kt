@@ -282,4 +282,43 @@ class ProotProcessesTest {
         }
         assertEquals(listOf(proot to 3, shell to 9, 1810 to 9, 1900 to 9), sent)
     }
+
+    private fun survivors() = FakeProcFs(childrenFiles = false).apply {
+        add(app, ppid = 1)
+        add(1900, ppid = 1, sid = proot)
+        add(1901, ppid = 1900, sid = proot)
+        add(2000, ppid = 1)
+        add(2001, ppid = 2000, sid = 2000)
+    }
+
+    @Test
+    fun sessionMembersFindsProcessesBySessionId() {
+        assertEquals(listOf(1900, 1901), ProotProcesses(survivors()).sessionMembers(proot))
+        assertEquals(listOf(2000, 2001), ProotProcesses(survivors()).sessionMembers(2000))
+    }
+
+    @Test
+    fun survivorsOfAProotThatIsGoneAreKilled() {
+        val sent = mutableListOf<Pair<Int, Int>>()
+        val killed = killSurvivors(proot, self = app, ProotProcesses(survivors())) { pid, signal -> sent += pid to signal }
+        assertEquals(listOf(1900 to 9, 1901 to 9), sent)
+        assertEquals(setOf(1900, 1901), killed)
+    }
+
+    @Test
+    fun theSurvivorSweepNeverSignalsTheApp() {
+        val proc = survivors().apply { add(app, ppid = 1, sid = proot) }
+        val sent = mutableListOf<Pair<Int, Int>>()
+        killSurvivors(proot, self = app, ProotProcesses(proc)) { pid, signal -> sent += pid to signal }
+        assertEquals(listOf(1900 to 9, 1901 to 9), sent)
+    }
+
+    @Test
+    fun theSurvivorSweepLeavesAReusedProotPidAndItsSessionAlone() {
+        val proc = survivors().apply { add(proot, ppid = 1) }
+        val sent = mutableListOf<Pair<Int, Int>>()
+        val killed = killSurvivors(proot, self = app, ProotProcesses(proc)) { pid, signal -> sent += pid to signal }
+        assertTrue(sent.isEmpty())
+        assertTrue(killed.isEmpty())
+    }
 }

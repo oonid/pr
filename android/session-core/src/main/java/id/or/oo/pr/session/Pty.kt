@@ -9,6 +9,7 @@ interface Pty {
     fun sendEof()
     fun kill()
     fun forceKill()
+    fun killSurvivors(): Set<Int> = emptySet()
     fun close()
     val exitCode: Int?
 }
