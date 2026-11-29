@@ -99,6 +99,21 @@ fn remove_with(distro_name: &str, is_reset: bool, wipe: impl FnOnce(&Path)) -> R
         return Err("changed meanwhile".to_string());
     }
 
+    let install_path = if source_type == InstalledSourceType::Oci {
+        get_oci_container_dir(distro_name)
+    } else {
+        rootfs.clone()
+    };
+    let lock = match ContainerLock::exclusive(Path::new(&install_path), distro_name) {
+        Ok(lock) => lock,
+        Err(e) => {
+            if !marker.took_over() {
+                marker.finish()?;
+            }
+            return Err(e);
+        }
+    };
+
     if !is_reset && source_type == InstalledSourceType::Legacy {
         let override_path = format!("{}/{}.override.sh", plugins_dir, distro_name);
         if Path::new(&override_path).exists() {
@@ -112,12 +127,6 @@ fn remove_with(distro_name: &str, is_reset: bool, wipe: impl FnOnce(&Path)) -> R
     let display_name = plugin.map(|p| p.name.as_str()).unwrap_or(distro_name);
     msg_status(&format!("Wiping the rootfs of {}...", display_name));
 
-    let install_path = if source_type == InstalledSourceType::Oci {
-        get_oci_container_dir(distro_name)
-    } else {
-        rootfs.clone()
-    };
-
     let rootfs_path = Path::new(&install_path);
     if rootfs_path.exists() {
         wipe(rootfs_path);
@@ -125,6 +134,7 @@ fn remove_with(distro_name: &str, is_reset: bool, wipe: impl FnOnce(&Path)) -> R
     if rootfs_path.exists() {
         return Err(format!("failed to fully remove path '{}'", install_path));
     }
+    drop(lock);
     marker.finish()?;
 
     msg_status("Finished.");
@@ -579,6 +589,14 @@ pub fn command_rename(old_alias: &str, new_alias: &str) -> Result<(), String> {
         ));
         return Err("target exists".to_string());
     }
+    let lock = match ContainerLock::exclusive(Path::new(&old_rootfs), old_alias) {
+        Ok(lock) => lock,
+        Err(e) => {
+            target.finish()?;
+            source.finish()?;
+            return Err(e);
+        }
+    };
     let renamed = fs::rename(&old_rootfs, &new_rootfs).map_err(|e| format!("rename rootfs: {}", e));
     let relinked = match renamed {
         Ok(()) => rewrite_l2s_targets(
@@ -595,6 +613,7 @@ pub fn command_rename(old_alias: &str, new_alias: &str) -> Result<(), String> {
         }),
         Err(_) => Ok(()),
     };
+    drop(lock);
     target.finish()?;
     source.finish()?;
     renamed?;
@@ -1572,6 +1591,30 @@ mod tests {
     }
 
     #[test]
+    fn remove_refuses_while_a_backup_holds_the_lock() {
+        let env = TestPrefix::new("pr-cli-remove-backup-lock");
+        seed_rootfs(&env.legacy().join("deb"));
+        seed_rootfs(&env.containers().join("box/rootfs"));
+
+        for (parent, name, dir) in [
+            (env.legacy(), "deb", env.legacy().join("deb")),
+            (env.containers(), "box", env.containers().join("box")),
+        ] {
+            let backup = hold_lock(&dir, libc::LOCK_SH);
+            assert_eq!(
+                command_remove(name, false),
+                Err("backup running".to_string()),
+                "{}",
+                name
+            );
+            drop(backup);
+            assert_eq!(pending_install(&parent, name), None, "{}", name);
+        }
+        assert_rootfs(&env.legacy().join("deb"));
+        assert_rootfs(&env.containers().join("box/rootfs"));
+    }
+
+    #[test]
     fn backup_refuses_while_a_remove_holds_the_lock() {
         let env = TestPrefix::new("pr-cli-backup-remove-lock");
         seed_rootfs(&env.legacy().join("deb"));
@@ -1612,6 +1655,44 @@ mod tests {
 
         assert_eq!(inner, Some(Ok(())));
         assert!(first.is_file() && second.is_file());
+    }
+
+    #[test]
+    fn rename_refuses_while_a_backup_holds_the_lock() {
+        let env = TestPrefix::new("pr-cli-rename-backup-lock");
+        seed_rootfs(&env.legacy().join("mydistro"));
+        let backup = hold_lock(&env.legacy().join("mydistro"), libc::LOCK_SH);
+
+        assert_eq!(
+            command_rename("mydistro", "moved"),
+            Err("backup running".to_string())
+        );
+
+        drop(backup);
+        assert_rootfs(&env.legacy().join("mydistro"));
+        assert!(!env.legacy().join("moved").exists());
+        assert!(!has_marker(&env.legacy(), "mydistro"));
+        assert!(!has_marker(&env.legacy(), "moved"));
+    }
+
+    #[test]
+    fn restore_refuses_while_a_backup_holds_the_lock() {
+        let env = TestPrefix::new("pr-cli-restore-backup-lock");
+        let output = backup_of_a_good_box(&env);
+        let current = env.containers().join("box");
+        fs::create_dir_all(current.join("rootfs")).expect("current box");
+        fs::write(current.join("rootfs/current"), b"current").expect("current file");
+        let backup = hold_lock(&current, libc::LOCK_SH);
+
+        assert_eq!(
+            command_restore(output.to_str().unwrap()),
+            Err("backup running".to_string())
+        );
+
+        drop(backup);
+        assert!(current.join("rootfs/current").is_file());
+        assert!(!current.join("rootfs/bin").exists());
+        assert_eq!(pending_install(&env.containers(), "box"), None);
     }
 
     #[test]

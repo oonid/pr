@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::color::*;
 use crate::commands_extra::force_remove_dir_all;
-use crate::install_marker::{pending_install, InstallMarker, PendingInstall};
+use crate::install_marker::{pending_install, ContainerLock, InstallMarker, PendingInstall};
 use crate::install_model::{write_oci_install_metadata, OciInstallMetadata};
 use crate::oci::{
     apply_layer_blob, blob_matches_digest, blob_path, blob_url, fetch_bearer_token, in_store,
@@ -636,6 +636,15 @@ fn claim_container(
     installed: impl Fn() -> bool,
 ) -> Result<InstallMarker, String> {
     let marker = InstallMarker::claim_reporting(parent, name)?;
+    let _lock = match ContainerLock::exclusive(dir, name) {
+        Ok(lock) => lock,
+        Err(e) => {
+            if !marker.took_over() {
+                marker.finish()?;
+            }
+            return Err(e);
+        }
+    };
     if marker.took_over() {
         msg_status(&format!(
             "Removing what an interrupted install or removal of '{}' left...",
@@ -3704,6 +3713,33 @@ mod tests {
 
             assert!(!dir.join("rootfs/half-written").exists());
             assert!(resolve_installed_rootfs("box").is_some());
+        });
+    }
+
+    #[test]
+    fn an_install_refuses_while_a_backup_holds_the_lock() {
+        use std::os::unix::io::AsRawFd;
+        with_test_prefix("pr-cli-install-backup-lock", GOOD_PLUGIN, |prefix| {
+            let containers = prefix.join("var/lib/pr/containers");
+            let dir = containers.join("box");
+            drop(InstallMarker::claim(&containers, "box").expect("mark"));
+            fs::create_dir_all(dir.join("rootfs/etc")).expect("rootfs");
+            fs::write(dir.join("rootfs/kept"), b"x").expect("file");
+            let backup = fs::File::open(&dir).expect("open dir");
+            assert_eq!(
+                unsafe { libc::flock(backup.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) },
+                0
+            );
+
+            let result = install_oci_container("box", || Ok(()));
+
+            drop(backup);
+            assert_eq!(result, Err("backup running".to_string()));
+            assert!(dir.join("rootfs/kept").is_file());
+            assert_eq!(
+                pending_install(&containers, "box"),
+                Some(PendingInstall::Interrupted)
+            );
         });
     }
 
