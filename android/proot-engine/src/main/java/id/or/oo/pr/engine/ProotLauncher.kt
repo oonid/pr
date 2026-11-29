@@ -7,6 +7,9 @@ import kotlin.concurrent.thread
 internal fun commandArgs(prefixDir: File, args: List<String>): List<String> =
     listOf(File(prefixDir, "bin/pr-cli").absolutePath) + args
 
+internal fun loginArgs(prCli: String, distro: String, user: String, isolated: Boolean): Array<String> =
+    arrayOf(prCli, "login", distro, "--user", user) + if (isolated) arrayOf("--isolated") else emptyArray()
+
 class ProotLauncher(private val host: ProotHost) {
 
     companion object {
@@ -30,7 +33,7 @@ class ProotLauncher(private val host: ProotHost) {
         }
 
         val envVars = buildEnvVars()
-        val args = arrayOf(prCli.absolutePath, "login", distroName, "--user", user)
+        val args = loginArgs(prCli.absolutePath, distroName, user, isolated)
 
         val (masterFd, pid) = PtyNative.forkPtyWithPid(args[0], args, envVars, rows, cols)
         if (masterFd < 0) {
