@@ -200,6 +200,7 @@ mod tests {
             comment: None,
             tarballs: Default::default(),
             has_setup: false,
+            tarball_strip: None,
         };
         let descriptor = InstallDescriptor::legacy_plugin(
             "Alpine Linux",

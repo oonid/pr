@@ -17,6 +17,7 @@ pub struct DistroPlugin {
     pub comment: Option<String>,
     pub tarballs: HashMap<String, TarballInfo>,
     pub has_setup: bool,
+    pub tarball_strip: Option<usize>,
 }
 
 impl DistroPlugin {
@@ -105,6 +106,7 @@ pub fn parse_plugin(path: &Path) -> Result<DistroPlugin, ParseError> {
     let mut name = None;
     let mut comment = None;
     let mut has_setup = false;
+    let mut tarball_strip = None;
     let mut urls: HashMap<String, String> = HashMap::new();
     let mut sha256s: HashMap<String, String> = HashMap::new();
 
@@ -120,6 +122,8 @@ pub fn parse_plugin(path: &Path) -> Result<DistroPlugin, ParseError> {
                 name = Some(value.to_string());
             } else if key == "DISTRO_COMMENT" {
                 comment = Some(value.to_string());
+            } else if key == "TARBALL_STRIP_OPT" {
+                tarball_strip = value.trim().parse().ok();
             } else if let Some(arch) = key.strip_prefix("TARBALL_URL_") {
                 urls.insert(arch.to_string(), value.to_string());
             } else if let Some(arch) = key.strip_prefix("TARBALL_SHA256_") {
@@ -166,6 +170,7 @@ pub fn parse_plugin(path: &Path) -> Result<DistroPlugin, ParseError> {
         comment,
         tarballs,
         has_setup,
+        tarball_strip,
     })
 }
 
@@ -252,6 +257,25 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pr-cli-no-plugins-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create dir");
         assert!(load_plugins(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_plugin_strip_option_is_parsed() {
+        let dir = std::env::temp_dir().join(format!("pr-cli-strip-opt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let with = dir.join("with.sh");
+        let without = dir.join("without.sh");
+        let bad = dir.join("bad.sh");
+        let base =
+            "DISTRO_NAME=\"X\"\nTARBALL_URL['aarch64']=\"https://example.invalid/a.tar.xz\"\n";
+        std::fs::write(&with, format!("{}TARBALL_STRIP_OPT=\"2\"\n", base)).expect("write");
+        std::fs::write(&without, base).expect("write");
+        std::fs::write(&bad, format!("{}TARBALL_STRIP_OPT=\"many\"\n", base)).expect("write");
+
+        assert_eq!(parse_plugin(&with).expect("parse").tarball_strip, Some(2));
+        assert_eq!(parse_plugin(&without).expect("parse").tarball_strip, None);
+        assert_eq!(parse_plugin(&bad).expect("parse").tarball_strip, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

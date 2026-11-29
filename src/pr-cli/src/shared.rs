@@ -99,9 +99,9 @@ pub fn write_rootfs_file(
     let mode = match mode {
         Some(mode) => mode,
         None => {
-            let current =
-                crate::oci::resolve_in_root(rootfs, std::path::Path::new(relative), true)?;
-            match std::fs::symlink_metadata(&current) {
+            match crate::oci::resolve_in_root(rootfs, std::path::Path::new(relative), true)
+                .and_then(|current| std::fs::symlink_metadata(&current).map_err(|e| e.to_string()))
+            {
                 Ok(meta) if meta.is_file() => (meta.permissions().mode() & 0o7777) | 0o600,
                 _ => 0o644,
             }
@@ -675,6 +675,27 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn rewriting_over_a_symlink_loop_replaces_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("pr-cli-link-loop-{}", nanos));
+        let rootfs = tmp.join("rootfs");
+        fs::create_dir_all(rootfs.join("etc")).expect("create etc");
+        std::os::unix::fs::symlink("motd", rootfs.join("etc/motd")).expect("symlink loop");
+
+        write_rootfs_file(&rootfs, "etc/motd", "hello\n", None).expect("write motd");
+
+        let meta = fs::symlink_metadata(rootfs.join("etc/motd")).expect("stat motd");
+        assert!(meta.is_file());
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o644);
+        assert_eq!(fs::read(rootfs.join("etc/motd")).unwrap(), b"hello\n");
+        let _ = fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn rewriting_a_link_to_a_directory_uses_the_default_mode() {

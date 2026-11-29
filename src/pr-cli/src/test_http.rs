@@ -18,6 +18,9 @@ pub enum Step {
         body: Vec<u8>,
         sent: usize,
     },
+    Chunked {
+        body: Vec<u8>,
+    },
     Trickle {
         body: Vec<u8>,
         chunks: usize,
@@ -147,6 +150,18 @@ fn respond(stream: &mut std::net::TcpStream, step: Step) -> std::io::Result<()> 
         Step::Truncated { body, sent } => {
             head(stream, "200 OK", &[], body.len())?;
             stream.write_all(&body[..sent])
+        }
+        Step::Chunked { body } => {
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            )?;
+            for chunk in body.chunks(16 * 1024) {
+                write!(stream, "{:x}\r\n", chunk.len())?;
+                stream.write_all(chunk)?;
+                write!(stream, "\r\n")?;
+            }
+            write!(stream, "0\r\n\r\n")
         }
         Step::Trickle { body, chunks, gap } => {
             head(stream, "200 OK", &[], body.len())?;
