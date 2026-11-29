@@ -64,7 +64,7 @@ Copied 46 files where termux-proot diverged from upstream. Initially 8 files wer
 2. Sets up sysroot per architecture from NDK headers/libs
 3. Compiles `vendor/samba/lib/talloc/talloc.c` with stub `replace.h` into `libtalloc.a`
 4. Builds proot via GNUmakefile with NDK clang
-5. Patches TLS alignment (see T1.5)
+5. Checks TLS alignment (see T1.5)
 6. Verifies output binary
 
 **talloc integration**: `vendor/samba/lib/talloc/` is compiled directly. Samba's `waf` build system is incompatible with cross-compilation, so `src/proot/lib/talloc/replace.h` provides minimal stubs (`uint8_t`, `bool`, `talloc_get_type_abort` fallback, dummy `_PUBLIC_` macro).
@@ -84,9 +84,9 @@ error: executable's TLS segment is underaligned: alignment is 8 (skew 0),
 needs to be at least 64 for ARM64 Bionic
 ```
 
-Fix: `fix_tls_alignment()` in build.sh uses Python to patch the `p_align` field of the PT_TLS program header from 8 to 64 post-link. This is necessary because the NDK linker doesn't propagate TLS variable alignment to the PT_TLS header in static builds.
+Check: `check_tls_alignment()` in build.sh reads the PT_TLS `p_align` after the link and stops the build if it is below 64. It patches nothing.
 
-`src/proot/src/tls-align.c` contains a dummy `__thread` variable included in the link to ensure a TLS segment exists, but the actual alignment fix is the post-build patch.
+`src/proot/src/tls-align.c` contains a dummy `__thread` variable included in the link to ensure a TLS segment exists, which gives the segment its 64-byte alignment.
 
 ---
 
@@ -205,7 +205,7 @@ proot extracts its loader to TMPDIR. If TMPDIR points to a noexec mount, this wi
 
 ### 6. Multi-architecture
 
-Currently only arm64 is tested. The build.sh supports arm as well (`--arch=arm`). Phase 2/4 must handle runtime arch detection and select the correct proot binary.
+Only arm64 is built; `build.sh --arch=arm` stops with a message. Phase 2/4 must handle runtime arch detection and select the correct proot binary.
 
 ---
 
@@ -244,7 +244,7 @@ src/proot/src/loader/loader-info.awk              # Rewritten for POSIX awk
 scripts/build.sh --arch=arm64
 
 # Output: build/out/arm64/proot (2.5MB)
-# TLS alignment is automatically patched to 64 bytes
+# TLS alignment is checked to be at least 64 bytes
 
 # To test on device:
 adb push build/out/arm64/proot /data/local/tmp/proot

@@ -15,13 +15,11 @@ TALLOC_STUB="${PROJECT_ROOT}/src/proot/lib/talloc"
 
 API_LEVEL=28
 
-ARCHS=("arm64" "arm")
+ARCHS=("arm64")
 
 declare -A NDK_ARCH TRIPLE
 NDK_ARCH[arm64]="arm64"
-NDK_ARCH[arm]="arm"
 TRIPLE[arm64]="aarch64-linux-android"
-TRIPLE[arm]="armv7a-linux-androideabi"
 
 usage() {
     echo "Usage: $0 [OPTIONS]"
@@ -29,16 +27,16 @@ usage() {
     echo "Build proot for Android using NDK cross-compilation."
     echo ""
     echo "Options:"
-    echo "  --arch=ARCH      Target architecture: arm64, arm, or all (default: all)"
+    echo "  --arch=ARCH      Target architecture: arm64 (default: arm64)"
     echo "  --ndk-path=PATH  Path to existing NDK installation (skips download)"
-    echo "  --skip-talloc    Skip libtalloc build (use existing)"
-    echo "  --skip-ndk       Skip NDK setup (NDK already configured)"
+    echo "  --skip-talloc    Use the built libtalloc; stop if it is not current"
+    echo "  --skip-ndk       Do not download the NDK or copy the sysroot; stop if missing or stale"
     echo "  --clean          Clean build output"
     echo "  -v, --verbose    Verbose output"
     echo "  -h, --help       Show this help"
     echo ""
     echo "Environment variables:"
-    echo "  NDK_PATH         Path to Android NDK (overrides --ndk-path)"
+    echo "  NDK_PATH         Path to Android NDK (--ndk-path overrides it)"
     echo "  PROOT_NDK_DIR    Directory for NDK download (default: build/ndk/)"
     echo ""
     echo "Output: build/out/<arch>/proot"
@@ -73,8 +71,11 @@ check_deps() {
 
 setup_ndk() {
     local ndk_path="${1:-}"
+    local skip_download="${2:-false}"
 
-    if [ -n "$ndk_path" ] && [ -d "$ndk_path" ]; then
+    if [ -n "$ndk_path" ]; then
+        [ -d "${ndk_path}/toolchains/llvm/prebuilt/linux-x86_64/bin" ] \
+            || die "Not an NDK directory: ${ndk_path}"
         NDK="$ndk_path"
         info "Using existing NDK at: $NDK"
         return
@@ -88,6 +89,10 @@ setup_ndk() {
         NDK="$ndk_install"
         info "Using cached NDK at: $NDK"
         return
+    fi
+
+    if $skip_download; then
+        die "NDK not found at ${ndk_install}; run without --skip-ndk or pass --ndk-path"
     fi
 
     step "Downloading Android NDK ${NDK_VERSION}"
@@ -140,6 +145,7 @@ toolchain_id() {
 
 setup_sysroot() {
     local arch="$1"
+    local skip_copy="${2:-false}"
     local triple="${TRIPLE[$arch]}"
     local sysroot
     sysroot="$(get_sysroot "$arch")"
@@ -150,6 +156,10 @@ setup_sysroot() {
     if [ -d "${sysroot}/usr/lib" ] && [ "$(cat "${sysroot}/.toolchain" 2>/dev/null)" = "$wanted" ]; then
         info "Sysroot for ${arch} already exists"
         return
+    fi
+
+    if $skip_copy; then
+        die "Sysroot for ${arch} is missing or stale; run without --skip-ndk"
     fi
 
     step "Setting up sysroot for ${arch}"
@@ -168,6 +178,7 @@ setup_sysroot() {
 
 build_talloc() {
     local arch="$1"
+    local skip_build="${2:-false}"
     local triple="${TRIPLE[$arch]}"
     local sysroot
     sysroot="$(get_sysroot "$arch")"
@@ -176,6 +187,15 @@ build_talloc() {
     local talloc_flags="-DNO_CONFIG_H=1 -D__STDC_WANT_LIB_EXT1__=1 -ffile-prefix-map=${PROJECT_ROOT}/= -O2 -Wall"
     local talloc_id
     talloc_id="$(toolchain_id "$triple"; echo "$talloc_flags")"
+
+    if $skip_build; then
+        if [ -f "$talloc_lib" ] && [ -f "$talloc_inc" ] \
+            && [ "$(cat "${talloc_lib}.id" 2>/dev/null)" = "$talloc_id" ]; then
+            info "Using built libtalloc for ${arch}"
+            return
+        fi
+        die "libtalloc for ${arch} is missing or built with another toolchain; run without --skip-talloc"
+    fi
 
     if [ -f "$talloc_lib" ] && [ -f "$talloc_inc" ] \
         && [ "$(cat "${talloc_lib}.id" 2>/dev/null)" = "$talloc_id" ] \
@@ -287,14 +307,9 @@ build_proot() {
     info "Built: ${out_dir}/proot ($(du -h "${out_dir}/proot" | cut -f1))"
 }
 
-fix_tls_alignment() {
+check_tls_alignment() {
     local arch="$1"
     local binary="${BUILD_DIR}/out/${arch}/proot"
-
-    if ! readelf -h "$binary" | grep -q 'Class:.*ELF64'; then
-        info "Not a 64-bit ELF (skipping TLS alignment fix)"
-        return
-    fi
 
     local tls_align_hex
     tls_align_hex=$(readelf -W -l "$binary" 2>/dev/null \
@@ -302,40 +317,17 @@ fix_tls_alignment() {
         | sed 's/0x//')
 
     if [ -z "$tls_align_hex" ]; then
-        info "No TLS segment found (skipping alignment fix)"
+        info "No TLS segment found (nothing to check)"
         return
     fi
 
     local tls_align=$((16#$tls_align_hex))
 
-    if [ "$tls_align" -ge 64 ]; then
-        info "TLS alignment already ${tls_align}-byte (OK)"
-        return
+    if [ "$tls_align" -lt 64 ]; then
+        die "TLS alignment is ${tls_align}-byte, below the 64 Android Bionic requires"
     fi
 
-    info "Fixing TLS alignment: ${tls_align} -> 64 (Android Bionic requirement)"
-
-    python3 -c "
-import struct, sys
-
-with open('${binary}', 'rb') as f:
-    data = bytearray(f.read())
-
-e_phoff = struct.unpack_from('<Q', data, 32)[0]
-e_phentsize = struct.unpack_from('<H', data, 54)[0]
-e_phnum = struct.unpack_from('<H', data, 56)[0]
-
-PT_TLS = 7
-for i in range(e_phnum):
-    off = e_phoff + i * e_phentsize
-    p_type = struct.unpack_from('<I', data, off)[0]
-    if p_type == PT_TLS:
-        struct.pack_into('<Q', data, off + 48, 64)
-        break
-
-with open('${binary}', 'wb') as f:
-    f.write(data)
-" || die "Failed to fix TLS alignment"
+    info "TLS alignment ${tls_align}-byte (OK)"
 }
 
 verify_binary() {
@@ -377,7 +369,7 @@ do_clean() {
 }
 
 main() {
-    local target_arch="all"
+    local target_arch="arm64"
     local ndk_path="${NDK_PATH:-}"
     local skip_talloc=false
     local skip_ndk=false
@@ -420,13 +412,19 @@ main() {
         exit 0
     fi
 
-    check_deps
+    case "$target_arch" in
+        arm64|all)
+            TARGET_ARCHS=("${ARCHS[@]}")
+            ;;
+        arm)
+            die "32-bit proot is not built; use --arch=arm64"
+            ;;
+        *)
+            die "Unknown architecture: ${target_arch}; use --arch=arm64"
+            ;;
+    esac
 
-    if [ "$target_arch" = "all" ]; then
-        TARGET_ARCHS=("${ARCHS[@]}")
-    else
-        TARGET_ARCHS=("$target_arch")
-    fi
+    check_deps
 
     echo "========================================="
     echo "  proot Android Build"
@@ -437,21 +435,13 @@ main() {
     echo "  Output:  ${BUILD_DIR}/out/"
     echo "========================================="
 
-    if ! $skip_ndk; then
-        setup_ndk "$ndk_path"
-    fi
+    setup_ndk "$ndk_path" "$skip_ndk"
 
     for arch in "${TARGET_ARCHS[@]}"; do
-        if ! $skip_ndk; then
-            setup_sysroot "$arch"
-        fi
-
-        if ! $skip_talloc; then
-            build_talloc "$arch"
-        fi
-
+        setup_sysroot "$arch" "$skip_ndk"
+        build_talloc "$arch" "$skip_talloc"
         build_proot "$arch"
-        fix_tls_alignment "$arch"
+        check_tls_alignment "$arch"
         verify_binary "$arch"
     done
 
