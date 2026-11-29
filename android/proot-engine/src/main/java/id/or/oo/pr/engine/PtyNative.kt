@@ -25,11 +25,27 @@ object PtyNative {
     }
 
     fun read(fd: Int, buf: ByteArray, offset: Int, length: Int): Int {
-        return nativeRead(fd, buf, offset, length)
+        return nativeRead(fd, -1, buf, offset, length)
     }
 
     fun write(fd: Int, buf: ByteArray, offset: Int, length: Int): Int {
-        return nativeWrite(fd, buf, offset, length)
+        return nativeWrite(fd, -1, buf, offset, length)
+    }
+
+    internal fun read(fd: Int, wakeFd: Int, buf: ByteArray, offset: Int, length: Int): Int {
+        return nativeRead(fd, wakeFd, buf, offset, length)
+    }
+
+    internal fun write(fd: Int, wakeFd: Int, buf: ByteArray, offset: Int, length: Int): Int {
+        return nativeWrite(fd, wakeFd, buf, offset, length)
+    }
+
+    internal fun wakeFd(): Int {
+        return nativeWakeFd()
+    }
+
+    internal fun wake(wakeFd: Int) {
+        nativeWake(wakeFd)
     }
 
     fun resize(fd: Int, rows: Int, cols: Int): Int {
@@ -49,10 +65,12 @@ object PtyNative {
     }
 
     private external fun nativeForkPty(cmd: String, args: Array<String>?, envVars: Array<String>?, rows: Int, cols: Int, pidOut: IntArray): Int
-    private external fun nativeRead(fd: Int, buf: ByteArray, offset: Int, length: Int): Int
-    private external fun nativeWrite(fd: Int, buf: ByteArray, offset: Int, length: Int): Int
+    private external fun nativeRead(fd: Int, wakeFd: Int, buf: ByteArray, offset: Int, length: Int): Int
+    private external fun nativeWrite(fd: Int, wakeFd: Int, buf: ByteArray, offset: Int, length: Int): Int
     private external fun nativeResize(fd: Int, rows: Int, cols: Int): Int
     private external fun nativeWaitPid(pid: Int): Int
     private external fun nativeWaitPidBlocking(pid: Int): Int
+    private external fun nativeWakeFd(): Int
+    private external fun nativeWake(fd: Int)
     private external fun nativeClose(fd: Int)
 }

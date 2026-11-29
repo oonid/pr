@@ -99,6 +99,11 @@ class ProotLauncher(private val host: ProotHost) {
         var exitCode: Int? = null
             private set
 
+        private val lock = Any()
+        private var inFlight = 0
+        private var wakeFd = -1
+        private var wakeFailed = false
+
         init {
             // Reap the child as soon as it exits, however the session ends; without a waiter it
             // stays a zombie until the app process dies.
@@ -109,30 +114,53 @@ class ProotLauncher(private val host: ProotHost) {
             }
         }
 
-        fun read(buf: ByteArray, offset: Int = 0, length: Int = buf.size): Int {
-            if (closed) return -1
-            return PtyNative.read(masterFd, buf, offset, length)
-        }
+        fun read(buf: ByteArray, offset: Int = 0, length: Int = buf.size): Int =
+            call { PtyNative.read(masterFd, wakeFd, buf, offset, length) }
 
-        fun write(data: ByteArray): Int {
-            if (closed) return -1
-            return PtyNative.write(masterFd, data, 0, data.size)
-        }
+        fun write(data: ByteArray): Int = call { PtyNative.write(masterFd, wakeFd, data, 0, data.size) }
 
-        fun resize(rows: Int, cols: Int): Int {
-            if (closed) return -1
-            return PtyNative.resize(masterFd, rows, cols)
-        }
+        fun resize(rows: Int, cols: Int): Int = call { PtyNative.resize(masterFd, rows, cols) }
 
-        /** Close the master; the child gets a hangup, and the reaper collects its exit code. */
-        @Synchronized
+        /**
+         * Close the master; the child gets a hangup, and the reaper collects its exit code.
+         * A [read] or [write] in flight returns -1 at once, and the master is closed when the
+         * last call in flight returns; every call after this one returns -1.
+         */
         fun close() {
-            if (!closed) {
+            val idle = synchronized(lock) {
+                if (closed) return
                 closed = true
-                try {
-                    PtyNative.close(masterFd)
-                } catch (_: Exception) {}
+                if (inFlight > 0) PtyNative.wake(wakeFd)
+                inFlight == 0
             }
+            if (idle) release()
+        }
+
+        private inline fun call(action: () -> Int): Int {
+            synchronized(lock) {
+                if (closed) return -1
+                if (wakeFd < 0) {
+                    wakeFd = PtyNative.wakeFd()
+                    if (wakeFd < 0 && !wakeFailed) {
+                        wakeFailed = true
+                        Log.w(TAG, "no eventfd for the pty of pid $pid; close() cannot wake a blocked read or write")
+                    }
+                }
+                inFlight++
+            }
+            try {
+                return action()
+            } finally {
+                val last = synchronized(lock) { --inFlight == 0 && closed }
+                if (last) release()
+            }
+        }
+
+        private fun release() {
+            try {
+                PtyNative.close(masterFd)
+                if (wakeFd >= 0) PtyNative.close(wakeFd)
+            } catch (_: Exception) {}
         }
     }
 }

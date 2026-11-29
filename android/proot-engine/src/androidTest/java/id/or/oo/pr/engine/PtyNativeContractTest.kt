@@ -8,6 +8,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -236,7 +237,7 @@ class PtyNativeContractTest {
         val out = java.io.File(cache, "pit-close-${System.nanoTime()}")
         val (masterFd, pid) = PtyNative.forkPtyWithPid(
             "/system/bin/sh",
-            arrayOf("sh", "-c", "stty raw -echo; trap '' HUP; dd bs=1 count=1 of=${out.absolutePath} 2>/dev/null"),
+            arrayOf("sh", "-c", "stty raw -echo || exit 99; trap '' HUP; dd bs=1 count=1 of=${out.absolutePath} 2>/dev/null"),
             null, 24, 80)
         assertTrue("forkPty failed", masterFd >= 0 && pid > 0)
         Thread.sleep(500)
@@ -248,6 +249,7 @@ class PtyNativeContractTest {
         while (session.exitCode == null && System.currentTimeMillis() < deadline) Thread.sleep(50)
         val received = if (out.exists()) out.length() else 0L
         out.delete()
+        assumeTrue("stty raw is denied here", session.exitCode != 99)
         assertEquals("bytes the program received on close", 0L, received)
     }
 
