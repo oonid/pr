@@ -31,6 +31,8 @@ object SystemProcFs : ProcFs {
     private fun read(path: String): String? = runCatching { File(path).readText() }.getOrNull()
 }
 
+data class CancelTargets(val members: List<Int>, val tracers: List<Int>)
+
 class ProotProcesses(private val proc: ProcFs = SystemProcFs) {
 
     fun shells(proot: Int): List<Int> = childrenOf(proot)
@@ -53,6 +55,23 @@ class ProotProcesses(private val proc: ProcFs = SystemProcFs) {
         childrenOf(parent).filter { proc.cmdline(it)?.removeSuffix("\u0000")?.split('\u0000') == commandLine }
 
     fun descendants(roots: List<Int>): List<Int> = descendantsOf(roots)
+
+    fun cancelTargets(roots: List<Int>): CancelTargets {
+        val tracedBy = statuses().mapValues { (_, status) -> status?.let(::tracerPid) }
+        val members = LinkedHashSet(roots)
+        if (tracedBy.values.any { it == null }) {
+            members += descendantsOf(roots)
+        } else {
+            var found = roots
+            while (found.isNotEmpty()) {
+                val known = found.toSet()
+                val traced = tracedBy.filterValues { it in known }.keys
+                found = (descendantsOf(found) + traced).filter(members::add)
+            }
+        }
+        val tracing = members.mapNotNull { tracedBy[it] }.toSet()
+        return CancelTargets(members.toList(), members.filter { it in tracing })
+    }
 
     private fun childrenOf(pid: Int): List<Int> {
         val listed = listedChildren(pid)

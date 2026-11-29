@@ -27,6 +27,7 @@ class FakePty : Pty {
     private val exited = CountDownLatch(1)
     @Volatile var ignoresKill = false
     @Volatile var forceKillLeavesNoExitCode = false
+    @Volatile var forceKillTakesMs = 0L
     @Volatile var eofSent = false
     @Volatile var killed = false
     @Volatile var forceKilled = false
@@ -109,6 +110,7 @@ class FakePty : Pty {
     override fun forceKill() {
         record("forceKill")
         forceKilled = true
+        Thread.sleep(forceKillTakesMs)
         if (forceKillLeavesNoExitCode) chunks.put(end) else exit(137)
     }
 

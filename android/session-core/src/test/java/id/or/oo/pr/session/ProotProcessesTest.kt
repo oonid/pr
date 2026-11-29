@@ -199,4 +199,87 @@ class ProotProcessesTest {
     fun aTerminalSessionStillSparesTheLoginShell() {
         assertEquals(setOf(1810, 1811), ProotProcesses(session()).endTargets(proot, EndPolicy.SPARE_LOGIN_SHELL))
     }
+
+    @Test
+    fun cancelTargetsAreTheRootsTheirDescendantsAndEveryTraceeWithProotAsTheTracer() {
+        listOf(false, true).forEach { childrenFiles ->
+            val proc = session(childrenFiles).apply {
+                add(2000, ppid = app)
+                add(2100, ppid = 2000)
+                add(2200, ppid = 2100, tracer = 2100)
+                add(2300, ppid = 1, tracer = 2100)
+                add(2310, ppid = 2300, tracer = 2100)
+            }
+            assertEquals(
+                CancelTargets(listOf(2000, 2100, 2200, 2300, 2310), listOf(2100)),
+                ProotProcesses(proc).cancelTargets(listOf(2000)),
+            )
+        }
+    }
+
+    @Test
+    fun cancelTargetsOfALoginRootedAtProotFindItsReparentedTracees() {
+        val proc = session().apply {
+            add(1900, ppid = 1, tracer = proot)
+            add(2790, ppid = app)
+            add(2804, ppid = 2790, tracer = 2790)
+        }
+        assertEquals(
+            CancelTargets(listOf(proot, shell, 1810, 1811, 1900), listOf(proot)),
+            ProotProcesses(proc).cancelTargets(listOf(proot)),
+        )
+    }
+
+    @Test
+    fun cancelTargetsFallsBackToTheParentWalk() {
+        val proc = session().apply {
+            add(2000, ppid = app)
+            add(2100, ppid = 2000)
+            add(2200, ppid = 2100, tracer = 2100)
+            add(2210, ppid = 2200, tracer = 2100, statusReadable = false)
+            add(2300, ppid = 1, tracer = 2100)
+        }
+        assertEquals(
+            CancelTargets(listOf(2000, 2100, 2200, 2210), listOf(2100)),
+            ProotProcesses(proc).cancelTargets(listOf(2000)),
+        )
+    }
+
+    @Test
+    fun forceKillQuitsProotThenKillsEveryTraceeEndingWithProot() {
+        val proc = session().apply { add(1900, ppid = 1, tracer = proot) }
+        val processes = ProotProcesses(proc)
+        val sent = mutableListOf<Pair<Int, Int>>()
+        quitThenKill(proot, processes, quitWaitMs = 50, running = { processes.alive(setOf(proot)) }) { pid, signal ->
+            sent += pid to signal
+            if (signal == 3) proc.add(1950, ppid = 1, tracer = proot)
+        }
+        assertEquals(listOf(proot to 3, shell to 9, 1810 to 9, 1811 to 9, 1900 to 9, 1950 to 9, proot to 9), sent)
+    }
+
+    @Test
+    fun aProotThatExitsOnQuitIsNotKilled() {
+        val proc = session()
+        val sent = mutableListOf<Pair<Int, Int>>()
+        quitThenKill(proot, ProotProcesses(proc), quitWaitMs = 5_000, running = { proot to 3 !in sent }) { pid, signal ->
+            sent += pid to signal
+            if (signal == 3) listOf(shell, 1810, 1811).forEach { proc.add(it, ppid = 1, tracer = proot, state = 'Z') }
+        }
+        assertEquals(listOf(proot to 3), sent)
+    }
+
+    @Test
+    fun theTraceesOfAProotThatDiedBeforeKillingThemAreKilled() {
+        val proc = session().apply { add(1900, ppid = 1, tracer = proot) }
+        val sent = mutableListOf<Pair<Int, Int>>()
+        quitThenKill(proot, ProotProcesses(proc), quitWaitMs = 5_000, running = { proot to 3 !in sent }) { pid, signal ->
+            sent += pid to signal
+            if (signal == 3) {
+                proc.add(proot, ppid = app, state = 'Z')
+                proc.add(1811, ppid = 1, state = 'Z')
+                listOf(shell, 1810, 1900).forEach { proc.add(it, ppid = 1) }
+            }
+        }
+        assertEquals(listOf(proot to 3, shell to 9, 1810 to 9, 1900 to 9), sent)
+    }
 }

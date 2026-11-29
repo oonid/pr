@@ -2,6 +2,7 @@ package id.or.oo.pr.session
 
 import android.os.Process
 import id.or.oo.pr.engine.ProotLauncher
+import java.util.concurrent.TimeUnit
 
 class ProotPty(
     private val session: ProotLauncher.Session,
@@ -37,7 +38,8 @@ class ProotPty(
 
     override fun forceKill() {
         if (session.exitCode != null || session.pid <= 0) return
-        processes.forceKillTargets(session.pid).forEach { Process.sendSignal(it, Process.SIGNAL_KILL) }
+        val running = { session.exitCode == null && processes.alive(setOf(session.pid)) }
+        quitThenKill(session.pid, processes, ProcessRunner.QUIT_WAIT_MS, running, Process::sendSignal)
     }
 
     override fun close() {
@@ -49,6 +51,9 @@ class ProotPty(
 }
 
 private val END_SIGNALS = listOf(15, 18)
+private const val SIGQUIT = 3
+private const val SIGKILL = 9
+private const val QUIT_POLL_MS = 20L
 
 internal fun parentPid(stat: String): Int? {
     val afterName = stat.substringAfterLast(')', missingDelimiterValue = "").trim()
@@ -73,4 +78,24 @@ internal fun traceesOf(tracer: Int, statuses: Map<Int, String?>, exclude: Set<In
 internal fun forceKillTargets(proot: Int, statuses: Map<Int, String?>, walk: () -> List<Int>): List<Int> {
     val tracees = traceesOf(proot, statuses, exclude = setOf(proot)) ?: walk()
     return tracees.filter { it != proot }.distinct() + proot
+}
+
+internal fun quitThenKill(
+    proot: Int,
+    processes: ProotProcesses,
+    quitWaitMs: Long,
+    running: () -> Boolean,
+    signal: (pid: Int, signal: Int) -> Unit,
+) {
+    val tracees = processes.forceKillTargets(proot) - proot
+    signal(proot, SIGQUIT)
+    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(quitWaitMs)
+    while (running()) {
+        if (deadline - System.nanoTime() <= 0) {
+            processes.forceKillTargets(proot).forEach { signal(it, SIGKILL) }
+            return
+        }
+        Thread.sleep(QUIT_POLL_MS)
+    }
+    tracees.filter { processes.alive(setOf(it)) }.forEach { signal(it, SIGKILL) }
 }

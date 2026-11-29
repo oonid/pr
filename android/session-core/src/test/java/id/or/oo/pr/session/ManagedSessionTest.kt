@@ -155,6 +155,7 @@ class ManagedSessionTest {
         pty.ignoresEof = true
         pty.ignoresKill = true
         pty.forceKillLeavesNoExitCode = true
+        pty.forceKillTakesMs = ProcessRunner.QUIT_WAIT_MS
         val s = ManagedSession(
             alias = "alpine",
             pty = pty,

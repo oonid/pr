@@ -49,6 +49,28 @@ class ProcessRunnerTest {
         lines.map { it.toInt() } to (System.nanoTime() - started) / 1_000_000
     }
 
+    private fun cancelWithTree(
+        script: String = "trap '' TERM; echo \$\$; exec sleep 30",
+        onSignal: FakeProcFs.(pid: Int, signal: Int) -> Unit = { _, _ -> },
+        tree: FakeProcFs.(root: Int) -> Unit,
+    ): Pair<Int, List<Pair<Int, Int>>> = runBlocking {
+        val sent = CopyOnWriteArrayList<Pair<Int, Int>>()
+        val proc = FakeProcFs(childrenFiles = false)
+        val runner = ProcessRunner(
+            myPid,
+            { pid, signal -> sent += pid to signal; proc.onSignal(pid, signal) },
+            ProotProcesses(proc),
+            stopWaitMs = 100,
+        )
+        val job = launch(Dispatchers.Default) { runner.run(sh(script), emptyMap()) { lines += it } }
+        withTimeout(10_000) { while (lines.isEmpty()) delay(10) }
+        val root = lines.first().toInt()
+        proc.tree(root)
+        withTimeout(10_000) { job.cancelAndJoin() }
+        assertFalse(alive(root))
+        root to sent.toList()
+    }
+
     @Test
     fun linesStreamInOrderAndTheExitCodeIsReturned() = runBlocking {
         val code = withTimeout(10_000) {
@@ -152,5 +174,106 @@ class ProcessRunnerTest {
         withTimeout(10_000) { job.cancelAndJoin() }
 
         assertEquals(0, result)
+    }
+
+    @Test
+    fun cancelReachesATraceeReparentedToInit() {
+        val (root, sent) = cancelWithTree { root ->
+            add(root, ppid = myPid)
+            add(200, ppid = root)
+            add(300, ppid = 1, tracer = 200)
+            add(900, ppid = myPid)
+            add(901, ppid = 1, tracer = 900)
+        }
+        assertEquals(listOf(root to 15, 300 to 15, 200 to 15, 200 to 3, 300 to 9, 200 to 9, root to 9), sent)
+    }
+
+    @Test
+    fun cancelOfALoginRootedAtProotQuitsItFirst() {
+        val (root, sent) = cancelWithTree { root ->
+            add(root, ppid = myPid)
+            add(300, ppid = 1, tracer = root)
+        }
+        assertEquals(listOf(300 to 15, root to 15, root to 3, 300 to 9, root to 9), sent)
+    }
+
+    @Test
+    fun aCancelAfterTheProcessExitedSignalsNothing() = runBlocking {
+        val sent = CopyOnWriteArrayList<Pair<Int, Int>>()
+        val runner = ProcessRunner(myPid, { pid, signal -> sent += pid to signal })
+        var result: Int? = null
+        val job = launch(Dispatchers.Default) {
+            result = runner.run(sh("(sleep 3; echo late) & echo \$\$; exit 5"), emptyMap()) { lines += it }
+        }
+        withTimeout(10_000) { while (lines.isEmpty()) delay(5) }
+        val shell = lines.first().toInt()
+        withTimeout(10_000) { while (SystemProcFs.stat(shell) != null) delay(5) }
+        val started = System.nanoTime()
+
+        withTimeout(10_000) { job.cancelAndJoin() }
+
+        val tookMs = (System.nanoTime() - started) / 1_000_000
+        assertEquals(emptyList<Pair<Int, Int>>(), sent.toList())
+        assertEquals(5, result)
+        assertTrue("took $tookMs ms", tookMs < 1_000)
+    }
+
+    @Test
+    fun aReusedPidOfAnExitedTraceeHasItsChildrenSpared() {
+        val (root, sent) = cancelWithTree(
+            onSignal = { pid, signal ->
+                if (pid == 200 && signal == 3) {
+                    add(300, ppid = 1)
+                    add(310, ppid = 300)
+                    add(311, ppid = 1, tracer = 300)
+                }
+            },
+        ) { root ->
+            add(root, ppid = myPid)
+            add(200, ppid = root)
+            add(300, ppid = 1, tracer = 200)
+        }
+        assertEquals(listOf(root to 15, 300 to 15, 200 to 15, 200 to 3, 300 to 9, 200 to 9, root to 9), sent)
+    }
+
+    @Test
+    fun aProotThatExitsOnQuitIsNotKilled() {
+        var prCli = 0
+        val (root, sent) = cancelWithTree(
+            onSignal = { pid, signal ->
+                if (pid == 200 && signal == 3) {
+                    add(300, ppid = 1, tracer = 200, state = 'Z')
+                    add(200, ppid = prCli, state = 'Z')
+                }
+            },
+        ) { root ->
+            prCli = root
+            add(root, ppid = myPid)
+            add(200, ppid = root)
+            add(300, ppid = 1, tracer = 200)
+        }
+        assertEquals(listOf(root to 15, 300 to 15, 200 to 15, 200 to 3, root to 9), sent)
+    }
+
+    @Test
+    fun aTraceeThatAppearsAfterTheFirstScanIsKilled() {
+        val (root, sent) = cancelWithTree(
+            onSignal = { pid, signal -> if (pid == 200 && signal == 3) add(400, ppid = 1, tracer = 200) },
+        ) { root ->
+            add(root, ppid = myPid)
+            add(200, ppid = root)
+            add(300, ppid = 1, tracer = 200)
+        }
+        assertEquals(listOf(root to 15, 300 to 15, 200 to 15, 200 to 3, 300 to 9, 400 to 9, 200 to 9, root to 9), sent)
+    }
+
+    @Test
+    fun aRootReapedDuringTheStopIsNotSignalledAgain() {
+        val (root, sent) = cancelWithTree(script = "echo \$\$; exec sleep 30") { root ->
+            add(root, ppid = myPid)
+            add(200, ppid = root)
+            add(300, ppid = 1, tracer = 200)
+        }
+        assertEquals(listOf(root to 15, 300 to 15, 200 to 15, 200 to 3, 300 to 9, 200 to 9), sent)
     }
 }

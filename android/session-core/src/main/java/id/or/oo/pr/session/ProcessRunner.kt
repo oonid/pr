@@ -51,16 +51,20 @@ class ProcessRunner(
             val natural = withContext(NonCancellable) {
                 started.await()?.let { proc ->
                     val natural = if (proc.isAlive) null else proc.exitValue()
-                    val stopped = CompletableDeferred<Unit>()
-                    thread(isDaemon = true, name = "process-stop") {
-                        try {
-                            stop(proc, cmd)
-                        } finally {
-                            stopped.complete(Unit)
+                    if (natural == null) {
+                        val stopped = CompletableDeferred<Unit>()
+                        thread(isDaemon = true, name = "process-stop") {
+                            try {
+                                stop(proc, cmd)
+                            } finally {
+                                stopped.complete(Unit)
+                            }
                         }
+                        stopped.await()
+                        if (withTimeoutOrNull(stopWaitMs) { exit.join() } == null) proc.inputStream.close()
+                    } else {
+                        proc.inputStream.close()
                     }
-                    stopped.await()
-                    if (withTimeoutOrNull(stopWaitMs) { exit.join() } == null) proc.inputStream.close()
                     natural
                 }
             }
@@ -73,13 +77,20 @@ class ProcessRunner(
     private fun stop(proc: Process, cmd: List<String>) {
         runCatching {
             val roots = pidOf(proc)?.let(::listOf) ?: processes.children(parentPid, cmd)
-            val tree = roots + processes.descendants(roots)
-            tree.forEach { signal(it, SIGTERM) }
+            fun reaped(pid: Int) = pid in roots && !proc.isAlive
+            val targets = processes.cancelTargets(roots)
+            targets.members.sortedBy { it in targets.tracers }.forEach { if (!reaped(it)) signal(it, SIGTERM) }
             proc.destroy()
-            if (exited(proc, tree)) return@runCatching
-            (tree + processes.descendants(roots)).distinct()
+            if (gone(stopWaitMs) { proc.isAlive || processes.alive(targets.members.toSet()) }) return@runCatching
+            val quit = targets.tracers.filter { !reaped(it) && processes.alive(setOf(it)) }
+            quit.forEach { signal(it, SIGQUIT) }
+            gone(QUIT_WAIT_MS) { processes.alive(quit.toSet()) }
+            val again = processes.cancelTargets(roots.filterNot(::reaped) + (targets.tracers - roots.toSet()))
+            val tracers = targets.tracers + again.tracers
+            (targets.members + again.members).distinct()
                 .filter { processes.alive(setOf(it)) }
-                .forEach { signal(it, SIGKILL) }
+                .sortedBy { if (it in roots) 2 else if (it in tracers) 1 else 0 }
+                .forEach { if (!reaped(it)) signal(it, SIGKILL) }
             proc.destroyForcibly()
             proc.waitFor(stopWaitMs, TimeUnit.MILLISECONDS)
         }
@@ -89,9 +100,9 @@ class ProcessRunner(
         runCatching { (Process::class.java.getMethod("pid").invoke(proc) as Long).toInt() }.getOrNull()
             ?: pidIn(proc.toString())
 
-    private fun exited(proc: Process, tree: List<Int>): Boolean {
-        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(stopWaitMs)
-        while (proc.isAlive || processes.alive(tree.toSet())) {
+    private fun gone(waitMs: Long, running: () -> Boolean): Boolean {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs)
+        while (running()) {
             if (deadline - System.nanoTime() <= 0) return false
             Thread.sleep(POLL_MS)
         }
@@ -100,8 +111,10 @@ class ProcessRunner(
 
     companion object {
         const val STOP_WAIT_MS = 2_000L
+        const val QUIT_WAIT_MS = 500L
         private const val POLL_MS = 20L
         private const val SIGTERM = 15
+        private const val SIGQUIT = 3
         private const val SIGKILL = 9
         private val PID = Regex("""\bpid=(\d+)""")
 
