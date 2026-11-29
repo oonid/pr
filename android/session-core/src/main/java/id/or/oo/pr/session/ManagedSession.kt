@@ -11,7 +11,6 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
 import kotlin.concurrent.thread
-import kotlin.concurrent.write
 
 class ManagedSession(
     val alias: String,
@@ -41,6 +40,7 @@ class ManagedSession(
     internal var onEndRequested: () -> Unit = {}
 
     private val ptyLock = ReentrantReadWriteLock()
+    private val closing = AtomicBoolean(false)
     @Volatile
     private var closed = false
     private val input = LinkedBlockingQueue<ByteArray>()
@@ -171,11 +171,10 @@ class ManagedSession(
     }
 
     private fun closePty() {
-        ptyLock.write {
-            if (closed) return
-            closed = true
-            runCatching { pty.close() }
-        }
+        if (!closing.compareAndSet(false, true)) return
+        closed = true
+        runCatching { pty.close() }
+        if (ptyLock.writeLock().tryLock(CLOSE_WAIT_MS, TimeUnit.MILLISECONDS)) ptyLock.writeLock().unlock()
     }
 
     companion object {
@@ -184,6 +183,7 @@ class ManagedSession(
         const val EXIT_CODE_WAIT_MS = 2_000L
         const val KILL_EXIT_WAIT_MS = 500L
         private const val POLL_MS = 50L
+        private const val CLOSE_WAIT_MS = 500L
         private const val TAG = "PR"
         private val STOP = ByteArray(0)
         internal const val SCAN_MARGIN_MS = 1_000L
