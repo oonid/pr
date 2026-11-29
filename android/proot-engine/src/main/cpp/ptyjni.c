@@ -8,6 +8,8 @@
 #include <termios.h>
 #include <errno.h>
 #include <signal.h>
+#include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -20,12 +22,13 @@
 #define UNUSED __attribute__((unused))
 #define TAG "PTY"
 #define STILL_RUNNING (-2)
+#define WOKEN (-2)
 #define IO_CHUNK 8192
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
 static int open_ptm(void) {
-    int fd = open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC);
+    int fd = open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
         LOGE("open /dev/ptmx: %s", strerror(errno));
         return -1;
@@ -297,11 +300,25 @@ static bool slice_in_bounds(JNIEnv *env, jbyteArray jBuf, jint offset, jint leng
     return true;
 }
 
+static int await_fd(int fd, short events, int wake_fd) {
+    if (fd < 0) return -1;
+    struct pollfd fds[2] = {
+        {.fd = fd, .events = events},
+        {.fd = wake_fd, .events = POLLIN},
+    };
+    if (poll(fds, 2, -1) < 0) return errno == EINTR ? 0 : -1;
+    if (fds[1].revents) return WOKEN;
+    return 1;
+}
+
 JNIEXPORT jint JNICALL
 Java_id_or_oo_pr_engine_PtyNative_nativeRead(
-    JNIEnv *env, jclass cls UNUSED, jint fd, jbyteArray jBuf, jint offset, jint length) {
+    JNIEnv *env, jclass cls UNUSED, jint fd, jint wakeFd, jbyteArray jBuf, jint offset, jint length) {
 
     if (!slice_in_bounds(env, jBuf, offset, length)) return -1;
+    int ready = await_fd(fd, POLLIN, wakeFd);
+    if (ready == WOKEN || ready < 0) return -1;
+    if (ready == 0) return 0;
     jbyte chunk[IO_CHUNK];
     ssize_t n = read(fd, chunk, (size_t) (length < IO_CHUNK ? length : IO_CHUNK));
     if (n > 0) (*env)->SetByteArrayRegion(env, jBuf, offset, (jsize) n, chunk);
@@ -315,7 +332,7 @@ Java_id_or_oo_pr_engine_PtyNative_nativeRead(
 
 JNIEXPORT jint JNICALL
 Java_id_or_oo_pr_engine_PtyNative_nativeWrite(
-    JNIEnv *env, jclass cls UNUSED, jint fd, jbyteArray jBuf, jint offset, jint length) {
+    JNIEnv *env, jclass cls UNUSED, jint fd, jint wakeFd, jbyteArray jBuf, jint offset, jint length) {
 
     if (!slice_in_bounds(env, jBuf, offset, length)) return -1;
     jbyte chunk[IO_CHUNK];
@@ -325,12 +342,13 @@ Java_id_or_oo_pr_engine_PtyNative_nativeWrite(
         (*env)->GetByteArrayRegion(env, jBuf, offset + done, count, chunk);
         jint sent = 0;
         while (sent < count) {
+            int ready = await_fd(fd, POLLOUT, wakeFd);
+            if (ready == WOKEN) return -1;
+            if (ready < 0) return done + sent > 0 ? done + sent : -1;
+            if (ready == 0) continue;
             ssize_t n = write(fd, chunk + sent, (size_t) (count - sent));
-            if (n < 0 && errno == EINTR) continue;
-            if (n < 0) {
-                if (done + sent > 0 || errno == EAGAIN) return done + sent;
-                return -1;
-            }
+            if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+            if (n < 0) return done + sent > 0 ? done + sent : -1;
             sent += (jint) n;
         }
         done += count;
@@ -373,6 +391,16 @@ Java_id_or_oo_pr_engine_PtyNative_nativeWaitPidBlocking(JNIEnv *env UNUSED, jcla
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
     return -1;
+}
+
+JNIEXPORT jint JNICALL
+Java_id_or_oo_pr_engine_PtyNative_nativeWakeFd(JNIEnv *env UNUSED, jclass cls UNUSED) {
+    return eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+}
+
+JNIEXPORT void JNICALL
+Java_id_or_oo_pr_engine_PtyNative_nativeWake(JNIEnv *env UNUSED, jclass cls UNUSED, jint fd) {
+    eventfd_write(fd, 1);
 }
 
 JNIEXPORT void JNICALL

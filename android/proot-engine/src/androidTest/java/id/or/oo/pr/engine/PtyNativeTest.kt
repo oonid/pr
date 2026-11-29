@@ -40,4 +40,15 @@ class PtyNativeTest {
         
         PtyNative.close(masterFd)
     }
+
+    @Test
+    fun readAndWriteOnANegativeFdFailAtOnce() {
+        val results = java.util.concurrent.LinkedBlockingQueue<Int>()
+        kotlin.concurrent.thread(isDaemon = true) {
+            results.put(PtyNative.read(-1, ByteArray(16), 0, 16))
+            results.put(PtyNative.write(-1, ByteArray(16), 0, 16))
+        }
+        assertEquals(-1, results.poll(2, java.util.concurrent.TimeUnit.SECONDS))
+        assertEquals(-1, results.poll(2, java.util.concurrent.TimeUnit.SECONDS))
+    }
 }
