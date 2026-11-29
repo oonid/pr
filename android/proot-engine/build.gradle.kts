@@ -5,6 +5,7 @@ plugins {
 android {
     namespace = "id.or.oo.pr.engine"
     compileSdk = 37
+    ndkVersion = "27.2.12479018"
 
     defaultConfig {
         minSdk = 28

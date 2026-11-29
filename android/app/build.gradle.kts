@@ -6,6 +6,7 @@ plugins {
 android {
     namespace = "id.or.oo.pr"
     compileSdk = 37
+    ndkVersion = "27.2.12479018"
 
     defaultConfig {
         applicationId = "id.or.oo.pr"
