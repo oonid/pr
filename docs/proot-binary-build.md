@@ -239,7 +239,7 @@ src/proot/src/loader/loader-info.awk              # Rewritten for POSIX awk
 ## Reproducing the Build
 
 ```bash
-# Prerequisites: make, python3, readelf, file, curl, unzip, ~2GB disk for NDK
+# Prerequisites: make, readelf, file, curl, unzip, ~2GB disk for NDK
 
 scripts/build.sh --arch=arm64
 

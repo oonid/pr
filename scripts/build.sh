@@ -27,7 +27,7 @@ usage() {
     echo "Build proot for Android using NDK cross-compilation."
     echo ""
     echo "Options:"
-    echo "  --arch=ARCH      Target architecture: arm64 (default: arm64)"
+    echo "  --arch=ARCH      Target architecture: arm64 or all (same as arm64) (default: arm64)"
     echo "  --ndk-path=PATH  Path to existing NDK installation (skips download)"
     echo "  --skip-talloc    Use the built libtalloc; stop if it is not current"
     echo "  --skip-ndk       Do not download the NDK or copy the sysroot; stop if missing or stale"
@@ -59,7 +59,7 @@ step() {
 
 check_deps() {
     local missing=()
-    for cmd in make python3 readelf file curl unzip sha256sum; do
+    for cmd in make readelf file curl unzip sha256sum; do
         if ! command -v "$cmd" &>/dev/null; then
             missing+=("$cmd")
         fi
