@@ -1,6 +1,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -79,11 +79,11 @@ pub struct ContainerLock {
 
 impl ContainerLock {
     pub fn shared(dir: &Path) -> Result<Option<Self>, String> {
-        lock_container(dir, libc::LOCK_SH)
+        lock_container(dir, libc::LOCK_SH, false)
     }
 
     pub fn exclusive(dir: &Path, name: &str) -> Result<Option<Self>, String> {
-        lock_container(dir, libc::LOCK_EX).map_err(|e| {
+        lock_container(dir, libc::LOCK_EX, true).map_err(|e| {
             if e != BUSY {
                 return e;
             }
@@ -96,13 +96,40 @@ impl ContainerLock {
     }
 }
 
-fn lock_container(dir: &Path, operation: libc::c_int) -> Result<Option<ContainerLock>, String> {
+fn open_directory(dir: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)
+}
+
+fn open_directory_granting_read(dir: &Path) -> std::io::Result<File> {
+    match open_directory(dir) {
+        Err(e) if e.raw_os_error() == Some(libc::EACCES) => {
+            let meta = fs::symlink_metadata(dir)?;
+            if !meta.is_dir() {
+                return Err(e);
+            }
+            let mode = meta.mode() & 0o7777;
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o500))?;
+            open_directory(dir)
+        }
+        other => other,
+    }
+}
+
+fn lock_container(
+    dir: &Path,
+    operation: libc::c_int,
+    grant_read: bool,
+) -> Result<Option<ContainerLock>, String> {
     for _ in 0..CLAIM_ATTEMPTS {
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(dir)
-        {
+        let opened = if grant_read {
+            open_directory_granting_read(dir)
+        } else {
+            open_directory(dir)
+        };
+        let file = match opened {
             Ok(file) => file,
             Err(e)
                 if matches!(
