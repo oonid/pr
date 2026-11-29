@@ -794,8 +794,15 @@ fn copy_tree(source: &Path, destination: &Path, failures: &mut Vec<String>) {
     let result = (|| -> std::io::Result<()> {
         let meta = fs::symlink_metadata(source)?;
         let file_type = meta.file_type();
-        if !file_type.is_dir() {
-            if let Ok(existing) = fs::symlink_metadata(destination) {
+        let existing = fs::symlink_metadata(destination).ok();
+        if let Some(existing) = &existing {
+            if file_type.is_dir() {
+                if existing.file_type().is_symlink() {
+                    return Err(std::io::Error::other(
+                        "the destination is a symbolic link; not copying into it",
+                    ));
+                }
+            } else {
                 if existing.is_dir() {
                     return Err(std::io::Error::other("cannot overwrite a directory"));
                 }
@@ -805,7 +812,7 @@ fn copy_tree(source: &Path, destination: &Path, failures: &mut Vec<String>) {
         if file_type.is_symlink() {
             std::os::unix::fs::symlink(fs::read_link(source)?, destination)?;
         } else if file_type.is_dir() {
-            if !destination.is_dir() {
+            if !existing.is_some_and(|m| m.is_dir()) {
                 fs::create_dir(destination)?;
             }
             fs::set_permissions(destination, fs::Permissions::from_mode(0o700))?;
@@ -872,7 +879,7 @@ pub fn command_copy(src: &str, dst: &str) -> Result<(), String> {
     let (dst_dist, dst_path) = parse_dist_path(dst);
 
     let src_full = resolve_path(src_dist.as_deref(), &src_path)?;
-    let dst_full = resolve_path(dst_dist.as_deref(), &dst_path)?;
+    let dst_rootfs = dst_dist.as_deref().map(container_rootfs).transpose()?;
 
     if !Path::new(&src_full).exists() {
         msg_error(&format!(
@@ -882,18 +889,34 @@ pub fn command_copy(src: &str, dst: &str) -> Result<(), String> {
         return Err("source not found".to_string());
     }
 
+    let source = Path::new(&src_full);
+    let name = Path::new(&src_path).file_name().or(source.file_name());
+    let destination = match (&dst_rootfs, &dst_dist) {
+        (Some(rootfs), Some(dist)) => {
+            let target = guest_destination(rootfs, Path::new(&dst_path), dst)?;
+            match name {
+                Some(name) if target.is_dir() => {
+                    let guest = Path::new(&dst_path).join(name);
+                    let label = format!("{}:{}", dist, guest.display());
+                    guest_destination(rootfs, &guest, &label)?
+                }
+                _ => target,
+            }
+        }
+        _ => {
+            let mut destination = PathBuf::from(resolve_path(None, &dst_path)?);
+            if let Some(name) = name.filter(|_| destination.is_dir()) {
+                destination.push(name);
+            }
+            destination
+        }
+    };
+
     msg_status(&format!("Source: '{}'", src_full));
-    msg_status(&format!("Destination: '{}'", dst_full));
+    msg_status(&format!("Destination: '{}'", destination.display()));
 
     msg_status("Copying files, this may take a while...");
 
-    let source = Path::new(&src_full);
-    let mut destination = PathBuf::from(&dst_full);
-    if destination.is_dir() {
-        if let Some(name) = source.file_name() {
-            destination.push(name);
-        }
-    }
     let real_source = fs::canonicalize(source).map_err(|e| format!("resolve source: {}", e))?;
     let real_destination =
         resolved_target(&destination).map_err(|e| format!("resolve destination: {}", e))?;
@@ -936,17 +959,48 @@ fn parse_dist_path(input: &str) -> (Option<String>, String) {
     (None, input.to_string())
 }
 
+fn container_rootfs(dist: &str) -> Result<PathBuf, String> {
+    let Some((rootfs, _source_type)) = resolve_installed_rootfs(dist) else {
+        msg_error(&format!("distribution '{}' is not installed.", dist));
+        return Err("distro not installed".to_string());
+    };
+    Ok(PathBuf::from(rootfs))
+}
+
+fn resolve_guest(
+    rootfs: &Path,
+    path: &Path,
+    follow_last: bool,
+    label: &str,
+) -> Result<PathBuf, String> {
+    crate::oci::resolve_in_root(rootfs, path, follow_last).map_err(|e| {
+        let reason = e.rsplit_once(": ").map_or(e.as_str(), |(_, reason)| reason);
+        msg_error(&format!("can't copy '{}': {}.", label, reason));
+        format!("cannot resolve '{}'", label)
+    })
+}
+
+fn guest_destination(rootfs: &Path, path: &Path, label: &str) -> Result<PathBuf, String> {
+    let link = resolve_guest(rootfs, path, false, label)?;
+    let target = resolve_guest(rootfs, path, true, label)?;
+    if fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink())
+        && fs::symlink_metadata(&target).is_err()
+    {
+        msg_error(&format!(
+            "can't copy to '{}': not writing through a dangling symlink.",
+            label
+        ));
+        return Err("dangling destination symlink".to_string());
+    }
+    Ok(target)
+}
+
 fn resolve_path(dist: Option<&str>, path: &str) -> Result<String, String> {
     if let Some(d) = dist {
-        let Some((rootfs, _source_type)) = resolve_installed_rootfs(d) else {
-            msg_error(&format!("distribution '{}' is not installed.", d));
-            return Err("distro not installed".to_string());
-        };
-        let full = format!("{}/{}", rootfs, path);
-        let canonical = Path::new(&full)
-            .canonicalize()
-            .unwrap_or_else(|_| Path::new(&full).to_path_buf());
-        Ok(canonical.to_string_lossy().to_string())
+        let rootfs = container_rootfs(d)?;
+        let label = format!("{}:{}", d, path);
+        let resolved = resolve_guest(&rootfs, Path::new(path), true, &label)?;
+        Ok(resolved.to_string_lossy().to_string())
     } else {
         let canonical = Path::new(path)
             .canonicalize()
@@ -1471,6 +1525,259 @@ mod tests {
         assert_eq!(err, "distro not installed");
 
         std::env::remove_var("APP_PREFIX");
+        let _ = fs::remove_dir_all(tmp_dir);
+    }
+
+    #[test]
+    fn copy_follows_an_absolute_guest_link_inside_the_rootfs() {
+        let env = TestPrefix::new("pr-cli-copy-absolute-link");
+        let rootfs = env.containers().join("box/rootfs");
+        fs::create_dir_all(rootfs.join("bin")).expect("create bin");
+        fs::write(rootfs.join("bin/busybox"), b"guest busybox").expect("write busybox");
+        std::os::unix::fs::symlink("/bin/busybox", rootfs.join("bin/sh")).expect("symlink sh");
+        let out = env.base.join("out");
+        fs::create_dir_all(&out).expect("create out");
+
+        assert_eq!(command_copy("box:/bin/sh", out.to_str().unwrap()), Ok(()));
+
+        let names: Vec<_> = fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("sh")]);
+        assert_eq!(fs::read(out.join("sh")).unwrap(), b"guest busybox");
+    }
+
+    #[test]
+    fn copy_keeps_the_name_the_user_gave() {
+        let env = TestPrefix::new("pr-cli-copy-user-name");
+        let rootfs = env.containers().join("box/rootfs");
+        fs::create_dir_all(rootfs.join(".l2s")).expect("create l2s");
+        fs::create_dir_all(rootfs.join("usr/bin")).expect("create usr/bin");
+        fs::write(rootfs.join(".l2s/.l2s.tool0001.0002"), b"tool").expect("write tool");
+        std::os::unix::fs::symlink("../../.l2s/.l2s.tool0001.0002", rootfs.join("usr/bin/tool"))
+            .expect("symlink tool");
+        let out = env.base.join("out");
+        fs::create_dir_all(&out).expect("create out");
+
+        assert_eq!(
+            command_copy("box:/usr/bin/tool", out.to_str().unwrap()),
+            Ok(())
+        );
+
+        let names: Vec<_> = fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("tool")]);
+        assert_eq!(fs::read(out.join("tool")).unwrap(), b"tool");
+    }
+
+    #[test]
+    fn copy_creates_missing_directories_inside_the_rootfs() {
+        let env = TestPrefix::new("pr-cli-copy-missing-parent");
+        let rootfs = env.containers().join("box/rootfs");
+        fs::create_dir_all(rootfs.join("opt")).expect("create opt");
+        let file = env.base.join("file");
+        fs::write(&file, b"payload").expect("write file");
+
+        assert_eq!(
+            command_copy(file.to_str().unwrap(), "box:/opt/new/deep/file"),
+            Ok(())
+        );
+
+        assert_eq!(
+            fs::read(rootfs.join("opt/new/deep/file")).unwrap(),
+            b"payload"
+        );
+    }
+
+    fn merged_usr_box(env: &TestPrefix) -> PathBuf {
+        let rootfs = env.containers().join("box/rootfs");
+        fs::create_dir_all(rootfs.join("usr/bin")).expect("create usr/bin");
+        fs::create_dir_all(rootfs.join("usr/lib")).expect("create usr/lib");
+        std::os::unix::fs::symlink("usr/bin", rootfs.join("bin")).expect("symlink bin");
+        std::os::unix::fs::symlink("usr/lib", rootfs.join("lib")).expect("symlink lib");
+        rootfs
+    }
+
+    #[test]
+    fn copy_into_a_merged_usr_link_lands_in_usr() {
+        let env = TestPrefix::new("pr-cli-copy-merged-usr");
+        let rootfs = merged_usr_box(&env);
+        for name in ["f", "g"] {
+            fs::write(env.base.join(name), name).expect("write file");
+        }
+        fs::create_dir_all(env.base.join("d")).expect("create d");
+        fs::write(env.base.join("d/inner"), b"inner").expect("write inner");
+
+        assert_eq!(
+            command_copy(env.base.join("f").to_str().unwrap(), "box:/bin/"),
+            Ok(())
+        );
+        assert_eq!(
+            command_copy(env.base.join("g").to_str().unwrap(), "box:/bin"),
+            Ok(())
+        );
+        assert_eq!(
+            command_copy(env.base.join("d").to_str().unwrap(), "box:/lib/"),
+            Ok(())
+        );
+
+        assert_eq!(fs::read(rootfs.join("usr/bin/f")).unwrap(), b"f");
+        assert_eq!(fs::read(rootfs.join("usr/bin/g")).unwrap(), b"g");
+        assert_eq!(fs::read(rootfs.join("usr/lib/d/inner")).unwrap(), b"inner");
+        assert_eq!(
+            fs::read_link(rootfs.join("bin")).unwrap(),
+            Path::new("usr/bin")
+        );
+        assert_eq!(
+            fs::read_link(rootfs.join("lib")).unwrap(),
+            Path::new("usr/lib")
+        );
+    }
+
+    #[test]
+    fn copy_over_an_in_root_file_link_replaces_its_target_inside_the_rootfs() {
+        let env = TestPrefix::new("pr-cli-copy-file-link");
+        let rootfs = merged_usr_box(&env);
+        fs::write(rootfs.join("usr/bin/dash"), b"old dash").expect("write dash");
+        std::os::unix::fs::symlink("dash", rootfs.join("usr/bin/sh")).expect("symlink sh");
+        let file = env.base.join("sh");
+        fs::write(&file, b"new shell").expect("write file");
+
+        assert_eq!(
+            command_copy(file.to_str().unwrap(), "box:/usr/bin/sh"),
+            Ok(())
+        );
+        assert_eq!(fs::read(rootfs.join("usr/bin/dash")).unwrap(), b"new shell");
+        assert_eq!(
+            fs::read_link(rootfs.join("usr/bin/sh")).unwrap(),
+            Path::new("dash")
+        );
+
+        fs::write(rootfs.join("usr/bin/dash"), b"old dash").expect("reset dash");
+        assert_eq!(command_copy(file.to_str().unwrap(), "box:/bin/"), Ok(()));
+        assert_eq!(fs::read(rootfs.join("usr/bin/dash")).unwrap(), b"new shell");
+        assert_eq!(
+            fs::read_link(rootfs.join("usr/bin/sh")).unwrap(),
+            Path::new("dash")
+        );
+    }
+
+    #[test]
+    fn copy_refuses_a_dangling_destination_link() {
+        let env = TestPrefix::new("pr-cli-copy-dangling-link");
+        let rootfs = merged_usr_box(&env);
+        std::os::unix::fs::symlink("missing", rootfs.join("usr/bin/gone")).expect("symlink");
+        let file = env.base.join("gone");
+        fs::write(&file, b"payload").expect("write file");
+
+        assert!(command_copy(file.to_str().unwrap(), "box:/usr/bin/gone").is_err());
+        assert!(command_copy(file.to_str().unwrap(), "box:/bin/").is_err());
+
+        assert!(fs::symlink_metadata(rootfs.join("usr/bin/missing")).is_err());
+        assert_eq!(
+            fs::read_link(rootfs.join("usr/bin/gone")).unwrap(),
+            Path::new("missing")
+        );
+    }
+
+    #[test]
+    fn copy_dotdot_stops_at_the_rootfs() {
+        let env = TestPrefix::new("pr-cli-copy-dotdot");
+        let rootfs = env.containers().join("box/rootfs");
+        fs::create_dir_all(&rootfs).expect("create rootfs");
+        let file = env.base.join("f");
+        fs::write(&file, b"payload").expect("write file");
+
+        assert_eq!(
+            command_copy(file.to_str().unwrap(), "box:/../../../../x"),
+            Ok(())
+        );
+
+        assert_eq!(fs::read(rootfs.join("x")).unwrap(), b"payload");
+        assert!(fs::symlink_metadata(env.containers().join("x")).is_err());
+    }
+
+    #[test]
+    fn copy_names_a_dotdot_source_after_the_directory_it_resolves_to() {
+        let tmp_dir = unique_temp_dir("pr-cli-copy-dotdot-source");
+        let src = tmp_dir.join("src");
+        fs::create_dir_all(src.join("sub")).expect("create sub");
+        fs::write(src.join("marker"), b"m").expect("write marker");
+        let out = tmp_dir.join("out");
+        fs::create_dir_all(&out).expect("create out");
+
+        assert_eq!(
+            command_copy(src.join("sub/..").to_str().unwrap(), out.to_str().unwrap()),
+            Ok(())
+        );
+
+        assert_eq!(fs::read(out.join("src/marker")).unwrap(), b"m");
+        let _ = fs::remove_dir_all(tmp_dir);
+    }
+
+    #[test]
+    fn copy_reports_an_unresolvable_guest_path_without_the_host_path() {
+        let env = TestPrefix::new("pr-cli-copy-unresolvable");
+        let rootfs = env.containers().join("box/rootfs");
+        fs::create_dir_all(rootfs.join("etc")).expect("create etc");
+        fs::write(rootfs.join("etc/hosts"), b"hosts").expect("write hosts");
+        let file = env.base.join("f");
+        fs::write(&file, b"payload").expect("write file");
+        let out = env.base.join("out");
+
+        let from = command_copy("box:/etc/hosts/x", out.to_str().unwrap()).unwrap_err();
+        let to = command_copy(file.to_str().unwrap(), "box:/etc/hosts/x").unwrap_err();
+
+        let host = env.base.to_string_lossy().to_string();
+        assert!(!from.contains(&host), "{}", from);
+        assert!(!to.contains(&host), "{}", to);
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn copy_never_writes_through_a_guest_symlink() {
+        let env = TestPrefix::new("pr-cli-copy-guest-symlink");
+        let rootfs = env.containers().join("box/rootfs");
+        fs::create_dir_all(rootfs.join("root")).expect("create root");
+        let outside = env.base.join("outside");
+        fs::create_dir_all(&outside).expect("create outside");
+        std::os::unix::fs::symlink(&outside, rootfs.join("root/out")).expect("symlink out");
+        let file = env.base.join("file");
+        fs::write(&file, b"payload").expect("write file");
+        let dir = env.base.join("dir");
+        fs::create_dir_all(&dir).expect("create dir");
+        fs::write(dir.join("inner"), b"payload").expect("write inner");
+
+        assert!(command_copy(file.to_str().unwrap(), "box:/root/out").is_err());
+        assert!(command_copy(dir.to_str().unwrap(), "box:/root/out").is_err());
+
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        assert_eq!(fs::read_link(rootfs.join("root/out")).unwrap(), outside);
+    }
+
+    #[test]
+    fn copy_tree_refuses_a_symlinked_destination_directory() {
+        let tmp_dir = unique_temp_dir("pr-cli-copy-tree-symlinked-dir");
+        let src = tmp_dir.join("src");
+        fs::create_dir_all(&src).expect("create src");
+        fs::write(src.join("f"), b"x").expect("seed");
+        let outside = tmp_dir.join("outside");
+        fs::create_dir_all(&outside).expect("create outside");
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o751)).expect("chmod outside");
+        let destination = tmp_dir.join("dst");
+        std::os::unix::fs::symlink(&outside, &destination).expect("symlink dst");
+        let mut failures = Vec::new();
+
+        copy_tree(&src, &destination, &mut failures);
+
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].contains("symbolic link"), "{}", failures[0]);
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        assert_eq!(mode_of(&outside), 0o751);
+        assert_eq!(fs::read_link(&destination).unwrap(), outside);
         let _ = fs::remove_dir_all(tmp_dir);
     }
 
