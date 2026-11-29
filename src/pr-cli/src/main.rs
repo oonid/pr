@@ -254,7 +254,7 @@ fn command_list(verbose: bool) {
     println!();
 
     if verbose {
-        println!("{}Supported distributions:{}", CYAN, RESET);
+        println!("{}Supported distributions (check):{}", CYAN, RESET);
     } else {
         println!(
             "{}Supported distributions (format: name < alias >):{}",
