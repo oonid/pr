@@ -203,6 +203,23 @@ class ManagedSessionTest {
     }
 
     @Test
+    fun endFinishesWhenProotIsGoneAndAWriteIsParked() {
+        pty.exitCode = 9
+        pty.terminalHeld = true
+        pty.ignoresEof = true
+        pty.ignoresKill = true
+        pty.writeGate = java.util.concurrent.CountDownLatch(1)
+        val s = session()
+        s.write("stuck".toByteArray())
+        eventually { pty.writesStarted == 1 }
+        s.end()
+        eventually { s.exit.value != null }
+        assertEquals(ManagedSession.Exit(9), s.exit.value)
+        assertEquals(listOf("signal", "eof", "kill", "forceKill", "killSurvivors", "close"), pty.calls)
+        pty.writeGate?.countDown()
+    }
+
+    @Test
     fun endLeavesTheSurvivorsAloneWhileProotRuns() {
         pty.ignoresEof = true
         pty.ignoresKill = true

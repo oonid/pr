@@ -39,6 +39,7 @@ class FakePty : Pty {
     @Volatile var resizesAfterClose = 0
     @Volatile var onClose: () -> Unit = {}
     @Volatile var writeGate: CountDownLatch? = null
+    @Volatile var writesStarted = 0
 
     @Volatile
     override var exitCode: Int? = null
@@ -71,6 +72,7 @@ class FakePty : Pty {
     }
 
     override fun write(data: ByteArray): Int {
+        writesStarted++
         writeGate?.await()
         if (exitCode != null && writeGate != null) throw IOException("Input/output error")
         if (closed) writesAfterClose++
