@@ -20,7 +20,7 @@ remap="target.${TARGET}.rustflags=['--remap-path-prefix=${cargo_home}=/cargo', '
 
 build() {
     echo "==> Building $1"
-    (cd "${PROJECT_ROOT}/src/$1" && cargo build --release --target "$TARGET" --config "$remap")
+    (cd "${PROJECT_ROOT}/src/$1" && cargo build --locked --release --target "$TARGET" --config "$remap")
 }
 
 check_alignment() {
