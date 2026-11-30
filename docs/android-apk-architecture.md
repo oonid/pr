@@ -578,6 +578,10 @@ Code checking for distro existence (`InstalledContainers` in the app) must check
 `pr-cli` claims a name before it creates the container's directory, by creating `.<alias>.pr-cli-installing` beside it (`var/lib/pr/containers/` for an OCI install, `var/lib/pr/installed-rootfs/` for a plugin install) and holding an exclusive `flock` on it. It removes the file as the last step of the install. The file sits outside the container's directory, so a backup or copy of the container never includes it, but a guest started with the app's directory bound in can still see it.
 
 - A name with the file is not installed: `login`, `test`, `backup`, `copy`, `rename` and `reset` refuse it, and `list` shows it as `busy` or `interrupted`, even before its directory exists.
+- `pr-cli inspect-install <alias> --json` reports `ready`, `busy`, `interrupted` or `absent` for a
+  known alias across both layouts. It returns schema version 1 and includes recorded OCI image
+  digests when available. The command reads install state without modifying the marker or rootfs.
+  Invalid aliases and inspection errors return a JSON error with a nonzero exit status.
 - An install refuses a name that has an unfinished install or removal of the other kind (OCI or plugin) until that one is removed.
 - If the lock is free, the install or removal was killed. `install` takes the lock over, removes what was left and starts again; `remove` takes it over and deletes the leftovers.
 - If the lock is held, another `pr-cli` is using the name, and `install`, `remove`, `rename` and `restore` refuse.
