@@ -7,6 +7,14 @@ import kotlin.concurrent.thread
 internal fun commandArgs(prefixDir: File, args: List<String>): List<String> =
     listOf(File(prefixDir, "bin/pr-cli").absolutePath) + args
 
+internal fun commandSummary(args: List<String>): String {
+    val program = args.firstOrNull()?.substringAfterLast('/') ?: return "no command"
+    val subcommand = if (program == "pr-cli") args.getOrNull(1) else null
+    val head = listOfNotNull(program, subcommand).joinToString(" ")
+    val count = args.size - 1 - (if (subcommand == null) 0 else 1)
+    return "$head: $count ${if (count == 1) "argument" else "arguments"}"
+}
+
 internal fun loginArgs(prCli: String, distro: String, user: String, isolated: Boolean): Array<String> =
     arrayOf(prCli, "login", distro, "--user", user) + if (isolated) arrayOf("--isolated") else emptyArray()
 
@@ -57,11 +65,11 @@ class ProotLauncher(private val host: ProotHost) {
         val envVars = buildEnvVars()
         val (masterFd, pid) = PtyNative.forkPtyWithPid(args[0], args.toTypedArray(), envVars, rows, cols)
         if (masterFd < 0) {
-            Log.e(TAG, "forkPty failed with fd=$masterFd for ${args.joinToString(" ")}")
+            Log.e(TAG, "forkPty failed with fd=$masterFd for ${commandSummary(args)}")
             return null
         }
 
-        Log.i(TAG, "PTY custom session started: ${args.joinToString(" ")}, masterFd=$masterFd")
+        Log.i(TAG, "PTY custom session started: ${commandSummary(args)}, masterFd=$masterFd")
         return Session(masterFd, pid)
     }
 

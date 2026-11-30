@@ -7,6 +7,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 
+internal fun prCliSummary(args: List<String>): String {
+    val head = args.firstOrNull()?.let { "pr-cli $it" } ?: "pr-cli"
+    val count = (args.size - 1).coerceAtLeast(0)
+    return "$head: $count ${if (count == 1) "argument" else "arguments"}"
+}
+
 class PrCliCommand(
     private val host: ProotHost,
     private val runner: CommandRunner = ProcessRunner(Process.myPid(), Process::sendSignal),
@@ -33,17 +39,14 @@ class PrCliCommand(
         val prCli = File(binDir, "pr-cli").absolutePath
         val cmd = listOf(prCli) + args
 
-        Log.d(TAG, "Running: ${cmd.joinToString(" ")}")
+        Log.d(TAG, "Running ${prCliSummary(args)}")
         val exitCode = runner.run(cmd, env) { line ->
             val cleaned = line
                 .replace(ANSI_CSI, "")
                 .replace(ANSI_OSC, "")
                 .replace("\r", "")
                 .trim()
-            if (cleaned.isNotEmpty()) {
-                Log.d(TAG, cleaned)
-                onLine(cleaned)
-            }
+            if (cleaned.isNotEmpty()) onLine(cleaned)
         }
         Log.d(TAG, "Exit code: $exitCode")
         return exitCode
