@@ -2,6 +2,7 @@ use clap::{Parser, Subcommand};
 use pr_cli::cmd_test::command_test;
 use pr_cli::color::*;
 use pr_cli::commands_extra;
+use pr_cli::inspect_install::command_inspect_install;
 use pr_cli::install::command_install;
 use pr_cli::install_marker::{marked_names, pending_install, PendingInstall};
 use pr_cli::install_model::load_oci_install_metadata;
@@ -56,6 +57,11 @@ enum Commands {
     List {
         #[arg(short, long)]
         verbose: bool,
+    },
+    InspectInstall {
+        alias: String,
+        #[arg(long, required = true)]
+        json: bool,
     },
     Backup {
         distro: String,
@@ -414,6 +420,11 @@ fn main() {
         }
         Commands::List { verbose } => {
             command_list(verbose);
+        }
+        Commands::InspectInstall { alias, json: _ } => {
+            if !command_inspect_install(&alias) {
+                std::process::exit(1);
+            }
         }
         Commands::Backup { distro, output } => {
             if let Err(e) = commands_extra::command_backup(&distro, output.as_deref()) {
