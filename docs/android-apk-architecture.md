@@ -525,7 +525,9 @@ names (see "Unfinished installs") before the run and after `pr-cli` stops, and r
 that is new. A container that was already Incomplete or installed before the run is never
 touched. If `pr-cli` had already exited when Cancel arrived, its result stands and nothing is
 removed. A custom install with a plugin name (not an OCI image) and an alias writes
-`etc/pr/<alias>.override.sh` before its rootfs, so a cancel in between can leave only that file,
+`etc/pr/<alias>.override.sh` before its rootfs (with `--override-tarball-url`, the file also holds
+`TARBALL_URL_<device arch>` and, with `--override-tarball-sha256`, `TARBALL_SHA256_<device arch>`,
+so `pr-cli list` accepts it and a reinstall finds the URL), so a cancel in between can leave only that file,
 which `pr-cli remove` does not delete and which blocks a later install of that alias ("already
 exists"); catalog and other OCI installs never take that path. A cancel during `pr-cli remove`
 may leave a half-removed

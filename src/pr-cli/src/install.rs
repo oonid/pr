@@ -1564,18 +1564,49 @@ fn cleanup_on_failure(rootfs: &str, distro_name: &str) {
     }
 }
 
-fn render_override_plugin(plugin: &DistroPlugin, alias: &str) -> String {
+struct TarballOverride<'a> {
+    arch: &'a str,
+    url: &'a str,
+    sha256: Option<&'a str>,
+}
+
+fn overridden_tarballs(
+    plugin: &DistroPlugin,
+    tarball: Option<&TarballOverride>,
+) -> std::collections::HashMap<String, crate::plugin::TarballInfo> {
+    let mut tarballs = plugin.tarballs.clone();
+    if let Some(over) = tarball {
+        tarballs.insert(
+            over.arch.to_string(),
+            crate::plugin::TarballInfo {
+                url: over.url.to_string(),
+                sha256: over.sha256.unwrap_or_default().to_string(),
+            },
+        );
+    }
+    tarballs
+}
+
+fn render_override_plugin(
+    plugin: &DistroPlugin,
+    alias: &str,
+    tarball: Option<&TarballOverride>,
+) -> String {
     let mut lines = Vec::new();
     lines.push(format!("DISTRO_NAME=\"{} - {}\"", plugin.name, alias));
     if let Some(comment) = &plugin.comment {
         lines.push(format!("DISTRO_COMMENT=\"{}\"", comment));
     }
-    let mut arches: Vec<&String> = plugin.tarballs.keys().collect();
+    let tarballs = overridden_tarballs(plugin, tarball);
+    let mut arches: Vec<&String> = tarballs.keys().collect();
     arches.sort();
     for arch in arches {
-        if let Some(tb) = plugin.tarballs.get(arch) {
+        if let Some(tb) = tarballs.get(arch) {
             lines.push(format!("TARBALL_URL_{}=\"{}\"", arch, tb.url));
-            lines.push(format!("TARBALL_SHA256_{}=\"{}\"", arch, tb.sha256));
+            let unverified = tarball.is_some_and(|o| o.arch == arch.as_str() && o.sha256.is_none());
+            if !unverified {
+                lines.push(format!("TARBALL_SHA256_{}=\"{}\"", arch, tb.sha256));
+            }
         }
     }
     lines.join("\n") + "\n"
@@ -1652,7 +1683,7 @@ pub fn command_install(
     let installed_rootfs_dir = get_installed_rootfs_dir();
     let download_cache_dir = get_download_cache_dir();
 
-    // Validate alias format if override-alias given
+    let device_arch = detect_device_arch();
     let mut override_plugin: Option<(String, String, DistroPlugin)> = None;
     let distro_name = if let Some(alias) = override_alias {
         validate_alias_format(alias)?;
@@ -1677,14 +1708,20 @@ pub fn command_install(
             .find(|p| p.alias == distro_name)
             .ok_or_else(|| format!("unknown distribution '{}'", distro_name))?;
 
+        let tarball_override = override_tarball_url.map(|url| TarballOverride {
+            arch: device_arch.as_str(),
+            url,
+            sha256: override_tarball_sha256,
+        });
+
         override_plugin = Some((
             override_alt,
-            render_override_plugin(orig_plugin, alias),
+            render_override_plugin(orig_plugin, alias, tarball_override.as_ref()),
             DistroPlugin {
                 alias: alias.to_string(),
                 name: format!("{} - {}", orig_plugin.name, alias),
                 comment: orig_plugin.comment.clone(),
-                tarballs: orig_plugin.tarballs.clone(),
+                tarballs: overridden_tarballs(orig_plugin, tarball_override.as_ref()),
                 has_setup: false,
                 tarball_strip: orig_plugin.tarball_strip,
             },
@@ -1747,9 +1784,6 @@ pub fn command_install(
         .ok_or_else(|| format!("failed to parse plugin for '{}'", distro_name))?;
 
     refuse_unfinished_install_in(&get_oci_containers_dir(), &distro_name)?;
-
-    // Detect device architecture
-    let device_arch = detect_device_arch();
 
     msg_status(&format!("Installing {}...", plugin.name));
 
@@ -1871,6 +1905,128 @@ pub fn command_install(
 
 #[cfg(test)]
 mod tests {
+    fn override_base_plugin(arches: &[&str]) -> DistroPlugin {
+        let mut tarballs = std::collections::HashMap::new();
+        for arch in arches {
+            tarballs.insert(
+                arch.to_string(),
+                crate::plugin::TarballInfo {
+                    url: format!("https://example.invalid/{}.tar.xz", arch),
+                    sha256: format!("orig{}", arch),
+                },
+            );
+        }
+        DistroPlugin {
+            alias: "base".to_string(),
+            name: "Base".to_string(),
+            comment: None,
+            tarballs,
+            has_setup: false,
+            tarball_strip: None,
+        }
+    }
+
+    #[test]
+    fn an_override_install_writes_the_tarball_url_for_this_arch() {
+        let plugin = override_base_plugin(&[]);
+        let text = render_override_plugin(
+            &plugin,
+            "x",
+            Some(&TarballOverride {
+                arch: "aarch64",
+                url: "https://example.invalid/o.tar.xz",
+                sha256: Some("abc"),
+            }),
+        );
+        assert!(text.contains("TARBALL_URL_aarch64=\"https://example.invalid/o.tar.xz\"\n"));
+        assert!(text.contains("TARBALL_SHA256_aarch64=\"abc\"\n"));
+        let no_sha = render_override_plugin(
+            &plugin,
+            "x",
+            Some(&TarballOverride {
+                arch: "aarch64",
+                url: "https://example.invalid/o.tar.xz",
+                sha256: None,
+            }),
+        );
+        assert!(no_sha.contains("TARBALL_URL_aarch64="));
+        assert!(!no_sha.contains("TARBALL_SHA256"));
+    }
+
+    #[test]
+    fn an_override_plugin_parses_back_with_its_url() {
+        let dir = unique_temp_dir("pr-cli-override-parse");
+        fs::create_dir_all(&dir).expect("create dir");
+        let path = dir.join("x.override.sh");
+        let over = TarballOverride {
+            arch: "x86_64",
+            url: "https://example.invalid/o.tar.xz",
+            sha256: Some("abc"),
+        };
+        fs::write(
+            &path,
+            render_override_plugin(&override_base_plugin(&[]), "x", Some(&over)),
+        )
+        .expect("write");
+        let parsed = crate::plugin::parse_plugin(&path).expect("parse");
+        let tb = parsed.tarballs.get("x86_64").expect("tarball");
+        assert_eq!(tb.url, "https://example.invalid/o.tar.xz");
+        assert_eq!(tb.sha256, "abc");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn list_does_not_warn_about_an_override_install() {
+        let dir = unique_temp_dir("pr-cli-override-list");
+        fs::create_dir_all(&dir).expect("create dir");
+        let over = TarballOverride {
+            arch: "aarch64",
+            url: "https://example.invalid/o.tar.xz",
+            sha256: None,
+        };
+        let plain = render_override_plugin(&override_base_plugin(&[]), "x", None);
+        fs::write(dir.join("x.override.sh"), &plain).expect("write");
+        let (_, before) = crate::plugin::load_plugins_checked(&dir);
+        assert_eq!(before.len(), 1);
+        fs::write(
+            dir.join("x.override.sh"),
+            render_override_plugin(&override_base_plugin(&[]), "x", Some(&over)),
+        )
+        .expect("write");
+        let (plugins, errors) = crate::plugin::load_plugins_checked(&dir);
+        assert!(errors.is_empty(), "{:?}", errors);
+        assert_eq!(plugins.len(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_override_keeps_other_arches_of_the_original_plugin() {
+        let plugin = override_base_plugin(&["aarch64", "x86_64"]);
+        let over = TarballOverride {
+            arch: "aarch64",
+            url: "https://example.invalid/o.tar.xz",
+            sha256: Some("new"),
+        };
+        let text = render_override_plugin(&plugin, "x", Some(&over));
+        assert!(text.contains("TARBALL_URL_x86_64=\"https://example.invalid/x86_64.tar.xz\""));
+        assert!(text.contains("TARBALL_SHA256_x86_64=\"origx86_64\""));
+        assert!(text.contains("TARBALL_URL_aarch64=\"https://example.invalid/o.tar.xz\""));
+        assert!(text.contains("TARBALL_SHA256_aarch64=\"new\""));
+        assert!(!text.contains("origaarch64"));
+        assert!(!text.contains("https://example.invalid/aarch64.tar.xz"));
+        let merged = overridden_tarballs(&plugin, Some(&over));
+        assert_eq!(merged["aarch64"].sha256, "new");
+        assert_eq!(merged["x86_64"].sha256, "origx86_64");
+        let bare = TarballOverride {
+            sha256: None,
+            ..over
+        };
+        assert_eq!(
+            overridden_tarballs(&plugin, Some(&bare))["aarch64"].sha256,
+            ""
+        );
+    }
+
     use super::*;
     use crate::install_marker::BUSY;
     use std::os::unix::fs::PermissionsExt;
