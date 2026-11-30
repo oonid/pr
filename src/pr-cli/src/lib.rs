@@ -3,6 +3,7 @@ pub mod catalog;
 pub mod cmd_test;
 pub mod color;
 pub mod commands_extra;
+pub mod inspect_install;
 pub mod install;
 pub mod install_marker;
 pub mod install_model;

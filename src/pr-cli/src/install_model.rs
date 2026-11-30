@@ -134,6 +134,14 @@ impl InstallDescriptor {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OciInstallProvenance {
+    pub manifest_digest: String,
+    pub index_digest: Option<String>,
+    pub os: Option<String>,
+    pub variant: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OciInstallMetadata {
     pub install_name: String,
     pub source_kind: String,
@@ -141,6 +149,8 @@ pub struct OciInstallMetadata {
     pub normalized_source_reference: String,
     pub selected_architecture: String,
     pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<OciInstallProvenance>,
 }
 
 impl OciInstallMetadata {
@@ -158,6 +168,7 @@ impl OciInstallMetadata {
             normalized_source_reference: normalized_source_reference.into(),
             selected_architecture: selected_architecture.into(),
             created_at,
+            provenance: None,
         }
     }
 }
@@ -277,6 +288,7 @@ mod tests {
         write_oci_install_metadata(&metadata_path, &metadata).expect("write metadata");
         let loaded = load_oci_install_metadata(&metadata_path).expect("load metadata");
         assert_eq!(loaded, metadata);
+        assert!(loaded.provenance.is_none());
 
         let _ = std::fs::remove_dir_all(base);
     }

@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::color::*;
 use crate::commands_extra::force_remove_dir_all;
 use crate::install_marker::{pending_install, ContainerLock, InstallMarker, PendingInstall};
-use crate::install_model::{write_oci_install_metadata, OciInstallMetadata};
+use crate::install_model::{write_oci_install_metadata, OciInstallMetadata, OciInstallProvenance};
 use crate::oci::{
     apply_layer_blob, blob_matches_digest, blob_path, blob_url, fetch_bearer_token, in_store,
     link_inside_root, parse_bearer_challenge, request_error, resolve_in_root, sanitize_layer_path,
@@ -123,14 +123,30 @@ struct ImageConfig {
     variant: Option<String>,
 }
 
+impl ImageConfig {
+    fn platform(&self) -> OciPlatform {
+        let mut platform = OciPlatform::new(self.os.clone(), self.architecture.clone());
+        platform.variant = self.variant.clone();
+        platform
+    }
+}
+
 const MAX_IMAGE_CONFIG_BYTES: usize = 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+
+struct FetchedOciManifest {
+    manifest: RegistryManifestResponse,
+    content_type: Option<String>,
+    digest: String,
+    bearer_token: Option<String>,
+}
 
 #[derive(Debug)]
 struct ResolvedOciManifest {
     manifest: OciManifest,
     config: ImageConfig,
     bearer_token: Option<String>,
+    provenance: OciInstallProvenance,
 }
 
 fn resolve_oci_reference(input: &str) -> Result<ResolvedOciReference, String> {
@@ -350,7 +366,7 @@ async fn fetch_manifest_json(
     url: &str,
     expected_digest: Option<&str>,
     retry: crate::oci::Retry,
-) -> Result<(RegistryManifestResponse, Option<String>, Option<String>), String> {
+) -> Result<FetchedOciManifest, String> {
     let accept = format!(
         "{},{},{},{}",
         OCI_IMAGE_INDEX_MEDIA_TYPE,
@@ -425,17 +441,23 @@ async fn fetch_manifest_json(
             }
             bytes.extend_from_slice(&chunk);
         }
-        if let Some(digest) = expected_digest {
-            if !crate::oci::bytes_match_digest(&bytes, digest)? {
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        if let Some(expected) = expected_digest {
+            if digest != crate::oci::normalize_expected_sha256(expected)? {
                 return Err(format!(
                     "OCI manifest {} does not match digest {}",
-                    shown, digest
+                    shown, expected
                 ));
             }
         }
-        let body = serde_json::from_slice::<RegistryManifestResponse>(&bytes)
+        let manifest = serde_json::from_slice::<RegistryManifestResponse>(&bytes)
             .map_err(|e| format!("decode OCI manifest {}: {}", shown, e))?;
-        return Ok((body, content_type, bearer_token.clone()));
+        return Ok(FetchedOciManifest {
+            manifest,
+            content_type,
+            digest: format!("sha256:{}", digest),
+            bearer_token,
+        });
     }
 
     Err(format!(
@@ -525,9 +547,7 @@ fn image_architecture(
     if config.architecture.trim().is_empty() {
         return Ok(None);
     }
-    let mut platform = OciPlatform::new(config.os.clone(), config.architecture.clone());
-    platform.variant = config.variant.clone();
-    if platform.runs_on(device_arch) {
+    if config.platform().runs_on(device_arch) {
         return Ok(Some(config.architecture.clone()));
     }
     let needed = match crate::oci::normalize_architecture(device_arch) {
@@ -562,21 +582,23 @@ async fn resolve_oci_manifest(
     let pinned = oci_ref
         .digest_reference
         .then_some(oci_ref.reference.as_str());
-    let (top_manifest, top_content_type, top_token) =
+    let top =
         fetch_manifest_json(&client, &manifest_url, pinned, crate::oci::NETWORK_RETRY).await?;
 
-    let top_media_type = top_manifest
+    let top_media_type = top
+        .manifest
         .media_type
         .as_deref()
-        .or(top_content_type.as_deref())
+        .or(top.content_type.as_deref())
         .unwrap_or_default()
         .to_ascii_lowercase();
     let is_index = top_media_type.contains("manifest.list")
         || top_media_type.contains("image.index")
-        || !top_manifest.manifests.is_empty();
+        || !top.manifest.manifests.is_empty();
 
-    let (selected_manifest, mut selected_token) = if is_index {
-        let descriptors: Vec<OciDescriptor> = top_manifest
+    let (selected, index_digest, platform) = if is_index {
+        let descriptors: Vec<OciDescriptor> = top
+            .manifest
             .manifests
             .into_iter()
             .map(map_descriptor)
@@ -593,18 +615,25 @@ async fn resolve_oci_manifest(
             oci_ref.repository.trim_matches('/'),
             selected.digest
         );
-        let (manifest, _, token) = fetch_manifest_json(
+        let mut fetched = fetch_manifest_json(
             &client,
             &selected_url,
             Some(&selected.digest),
             crate::oci::NETWORK_RETRY,
         )
         .await?;
-        (manifest, token.or(top_token))
+        fetched.bearer_token = fetched.bearer_token.or(top.bearer_token);
+        (fetched, Some(top.digest), selected.platform.clone())
     } else {
-        (top_manifest, top_token)
+        (top, None, None)
     };
 
+    let FetchedOciManifest {
+        manifest: selected_manifest,
+        digest: manifest_digest,
+        bearer_token: mut selected_token,
+        ..
+    } = selected;
     let config = selected_manifest
         .config
         .ok_or_else(|| "OCI manifest missing config descriptor".to_string())?;
@@ -617,6 +646,27 @@ async fn resolve_oci_manifest(
     let config_url = blob_url(&oci_ref.registry_base, &oci_ref.repository, &config.digest);
     let image_config =
         fetch_image_config(&client, &config_url, &config.digest, &mut selected_token).await?;
+
+    let os = if image_config.os.is_empty() {
+        platform
+            .as_ref()
+            .filter(|platform| !platform.os.is_empty())
+            .map(|platform| platform.os.clone())
+    } else {
+        Some(image_config.os.clone())
+    };
+    let config_variant = image_config
+        .platform()
+        .normalized_architecture()
+        .and_then(|arch| arch.variant)
+        .filter(|variant| !variant.is_empty());
+    let variant = config_variant.or_else(|| {
+        platform
+            .as_ref()
+            .and_then(OciPlatform::normalized_architecture)
+            .and_then(|arch| arch.variant)
+            .filter(|variant| !variant.is_empty())
+    });
 
     Ok(ResolvedOciManifest {
         manifest: OciManifest {
@@ -632,6 +682,12 @@ async fn resolve_oci_manifest(
         },
         config: image_config,
         bearer_token: selected_token,
+        provenance: OciInstallProvenance {
+            manifest_digest,
+            index_digest,
+            os,
+            variant,
+        },
     })
 }
 
@@ -875,13 +931,14 @@ fn populate_oci_container(
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| format!("system clock error while writing OCI metadata: {}", e))?
         .as_secs();
-    let metadata = OciInstallMetadata::new(
+    let mut metadata = OciInstallMetadata::new(
         install_name.to_string(),
         reference,
         normalized_oci_reference(resolved),
         selected_architecture,
         created_at,
     );
+    metadata.provenance = Some(resolved_manifest.provenance);
     write_oci_install_metadata(Path::new(&metadata_path), &metadata)
 }
 
@@ -2927,6 +2984,137 @@ mod tests {
             [served.config_path.clone(), served.layer_path.clone()]
         );
         assert_eq!(served.selected_architecture.as_deref(), Some("arm64"));
+    }
+
+    #[test]
+    fn oci_provenance_survives_tag_change_and_cache_clear() {
+        use crate::test_http::*;
+
+        let (layer, layer_digest) = gzip_layer("etc/os-release", b"ID=box\n");
+        let first_config = br#"{"os":"linux","architecture":"arm64v8"}"#;
+        let first = image_manifest(&digest_of(first_config), &layer_digest);
+        let second = [
+            image_manifest(&digest_of(ARM64_CONFIG), &layer_digest).as_slice(),
+            b"\n",
+        ]
+        .concat();
+        let first_digest = digest_of(&first);
+        let second_digest = digest_of(&second);
+        let index = index_bytes(&second_digest);
+        let index = String::from_utf8(index)
+            .expect("index JSON")
+            .replace(r#""architecture":"arm64""#, r#""architecture":"arm64-v8""#);
+        let index_digest = digest_of(index.as_bytes());
+        let server = serve(vec![
+            ok(&first),
+            ok(first_config),
+            ok(&layer),
+            ok(index.as_bytes()),
+            ok(&second),
+            ok(ARM64_CONFIG),
+        ]);
+        let resolved = ResolvedOciReference {
+            registry_base: server.base.clone(),
+            repository: "library/box".to_string(),
+            reference: "latest".to_string(),
+            digest_reference: false,
+        };
+        let guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let base = unique_temp_dir("oci-provenance");
+        std::env::set_var("APP_PREFIX", base.join("usr"));
+        std::env::set_var("DISTRO_ARCH", "aarch64");
+
+        let first_result = install_oci_container("first", || {
+            populate_oci_container("box:latest", &resolved, "first")
+        });
+        let second_result = install_oci_container("second", || {
+            populate_oci_container("box:latest", &resolved, "second")
+        });
+        let clear_result = crate::commands_extra::command_clear_cache();
+        let first_record = fs::read(get_oci_container_manifest_path("first"));
+        let second_record = fs::read(get_oci_container_manifest_path("second"));
+
+        std::env::remove_var("APP_PREFIX");
+        std::env::remove_var("DISTRO_ARCH");
+        drop(guard);
+        let _ = fs::remove_dir_all(base);
+
+        first_result.expect("first install");
+        second_result.expect("second install");
+        clear_result.expect("clear downloads");
+        let first_record: serde_json::Value =
+            serde_json::from_slice(&first_record.expect("first record")).expect("metadata JSON");
+        let second_record: serde_json::Value =
+            serde_json::from_slice(&second_record.expect("second record")).expect("metadata JSON");
+        assert_eq!(
+            first_record["provenance"],
+            serde_json::json!({
+            "manifest_digest": first_digest,
+                "index_digest": null,
+                "os": "linux",
+                "variant": "v8",
+            })
+        );
+        assert_eq!(
+            second_record["provenance"],
+            serde_json::json!({
+                "manifest_digest": second_digest,
+                "index_digest": index_digest,
+                "os": "linux",
+                "variant": "v8",
+            })
+        );
+    }
+
+    #[test]
+    fn unsuccessful_oci_installs_publish_no_install_record() {
+        use crate::test_http::*;
+
+        let (layer, layer_digest) = gzip_layer("bin/file", b"unused");
+        let manifest = image_manifest(&digest_of(ARM64_CONFIG), &layer_digest);
+        let server = serve(vec![
+            ok(&manifest),
+            ok(ARM64_CONFIG),
+            ok(&layer),
+            ok(&manifest),
+        ]);
+        let resolved = ResolvedOciReference {
+            registry_base: server.base.clone(),
+            repository: "library/box".to_string(),
+            reference: "latest".to_string(),
+            digest_reference: false,
+        };
+        let guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let base = unique_temp_dir("oci-provenance-failure");
+        std::env::set_var("APP_PREFIX", base.join("usr"));
+        std::env::set_var("DISTRO_ARCH", "aarch64");
+
+        let result = install_oci_container("box", || {
+            populate_oci_container("box:latest", &resolved, "box")
+        });
+        let wrong_pin = ResolvedOciReference {
+            reference: digest_of(b"different manifest"),
+            digest_reference: true,
+            ..resolved
+        };
+        let pinned_result = install_oci_container("pinned", || {
+            populate_oci_container("box", &wrong_pin, "pinned")
+        });
+        let unpublished = ["box", "pinned"].map(|alias| {
+            !Path::new(&get_oci_container_manifest_path(alias)).exists()
+                && resolve_installed_rootfs(alias).is_none()
+        });
+
+        std::env::remove_var("APP_PREFIX");
+        std::env::remove_var("DISTRO_ARCH");
+        drop(guard);
+        let _ = fs::remove_dir_all(base);
+
+        assert!(result.expect_err("missing etc").contains("missing /etc"));
+        assert!(pinned_result
+            .expect_err("manifest mismatch")
+            .contains("does not match digest"));
+        assert_eq!(unpublished, [true, true]);
     }
 
     #[test]
