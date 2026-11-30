@@ -101,16 +101,16 @@ CI runs `cargo fmt --check`, `cargo clippy -- -D warnings` (pr-cli and the test 
 
 ```bash
 cd android && ./gradlew :session-core:testDebugUnitTest :app:testDebugUnitTest :proot-engine:testDebugUnitTest
-# session-core, 237 tests: sessions, tasks, command sessions, terminal binds, Java constructors, End's /proc scan, PrCliCommand, ProcessRunner, bootstrap links
+# session-core, 239 tests: sessions, tasks, command sessions, terminal binds, Java constructors, End's /proc scan, PrCliCommand, ProcessRunner, bootstrap links
 # app, 72 tests: DistroOperations, InstalledContainers, NotificationAccess, RemovePrompt, TerminalKeys, TerminalStart
-# proot-engine, 7 tests: ProotLauncherTest (5), NetworkDnsTest (2)
+# proot-engine, 9 tests: ProotLauncherTest (7), NetworkDnsTest (2)
 ```
 
 ### PTY contract tests (instrumented)
 
 ```bash
 cd android && ./gradlew :proot-engine:connectedDebugAndroidTest
-# proot-engine, 23 instrumented tests (7 JVM tests run in CI)
+# proot-engine, 23 instrumented tests (9 JVM tests run in CI)
 ```
 
 - `PtyNativeContractTest.closingASessionSendsNothingToTheProgram` is skipped where `stty raw` is denied (for example the API 30 emulator). AGP's report lists that assumption skip as a failure ("AssumptionViolatedException: stty raw is denied here"); read it as a skip.
@@ -127,7 +127,7 @@ pr-cli embeds the guest test binary (`include_bytes!` in `cmd_test.rs`), so buil
 ```bash
 (cd src/proot-integration-test && cargo build --target aarch64-linux-android --release)
 (cd src/pr-cli && cargo test)
-# 476 tests: 447 library unit + 15 binary (13 main.rs + 2 enosys_test) + 14 integration (plugin parsers)
+# 483 tests: 454 library unit + 15 binary (13 main.rs + 2 enosys_test) + 14 integration (plugin parsers)
 ```
 
 ### On-device integration tests

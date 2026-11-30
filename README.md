@@ -113,7 +113,7 @@ CI checks formatting, runs Android clippy with warnings as errors on pr-cli and 
 cd android && ./gradlew :session-core:testDebugUnitTest :app:testDebugUnitTest
 ```
 
-**237 tests in `:session-core`**: session lifetime (`SessionManager` with its sessions and tasks, `ManagedSession`, `ServiceState`, notifications and their actions), command sessions (`CommandSessionFactory`, `Bind`, end policy, signal wait), terminal binds, the factories' constructors as a Java host sees them, End's `/proc` scan through a fake process table (`ProotProcesses`), `PrCliCommand`, the bootstrap's links (`NativeLinks`) and `ProcessRunner` (including cancel's SIGQUIT step), which runs real `/bin/sh` processes and skips on hosts without `/proc`. **72 tests in `:app`**: the list's operations (`DistroOperations`, `InstalledContainers`), Remove's confirmation text (`RemovePrompt`), the notification banner's choices (`NotificationAccess`), the key row's one-shot Ctrl and Alt, its key codes, and paste (`TerminalKeys`) and what a restored terminal does (`TerminalStart`). `./gradlew :proot-engine:testDebugUnitTest` runs the engine's 7 JVM tests.
+**239 tests in `:session-core`**: session lifetime (`SessionManager` with its sessions and tasks, `ManagedSession`, `ServiceState`, notifications and their actions), command sessions (`CommandSessionFactory`, `Bind`, end policy, signal wait), terminal binds, the factories' constructors as a Java host sees them, End's `/proc` scan through a fake process table (`ProotProcesses`), `PrCliCommand`, the bootstrap's links (`NativeLinks`) and `ProcessRunner` (including cancel's SIGQUIT step), which runs real `/bin/sh` processes and skips on hosts without `/proc`. **72 tests in `:app`**: the list's operations (`DistroOperations`, `InstalledContainers`), Remove's confirmation text (`RemovePrompt`), the notification banner's choices (`NotificationAccess`), the key row's one-shot Ctrl and Alt, its key codes, and paste (`TerminalKeys`) and what a restored terminal does (`TerminalStart`). `./gradlew :proot-engine:testDebugUnitTest` runs the engine's 9 JVM tests.
 
 ### Host-side (pr-cli unit tests)
 
@@ -123,7 +123,7 @@ cd android && ./gradlew :session-core:testDebugUnitTest :app:testDebugUnitTest
 (cd src/pr-cli && cargo test)
 ```
 
-**476 tests**: 447 library unit tests, 15 in the binaries and 14 plugin-parser integration tests.
+**483 tests**: 454 library unit tests, 15 in the binaries and 14 plugin-parser integration tests.
 
 ### Instrumented (requires connected Android device)
 

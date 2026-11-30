@@ -316,13 +316,14 @@ Known limits:
 Hard-linked files are link2symlink chains whose symlinks hold the absolute host path of the
 container's `.l2s` store, so every command that moves or reads a container has to deal with them:
 
-- **rename** rewrites each link whose target is in the old rootfs, under both app-data spellings
-  (`/data/data/<pkg>` and `/data/user/0/<pkg>`), replacing the link atomically and never following
-  a symlink. An old name that is not a valid
-  container name is reported as not installed.
-- **restore** finds where the archive's links were made from the l2s links themselves and rewrites
-  every one that points at another rootfs, so a backup restores under a new name with its hard
-  links working.
+- **rename** rewrites every symlink whose target is in the old rootfs, chain link or not, under
+  both app-data spellings (`/data/data/<pkg>` and `/data/user/0/<pkg>`), replacing the link
+  atomically and never following a symlink. An old name that is not a valid container name is
+  reported as not installed.
+- **restore** finds the old rootfs paths the archive's links were made under from the l2s chains
+  themselves, and rewrites only the links whose targets are under those paths, so a backup
+  restored into another prefix keeps its hard links working. Links into other containers or the
+  host are left as they are.
 - **backup** takes a shared `flock` on the container directory and never the install marker, so a
   killed backup leaves nothing behind and two backups can run together. While one runs, `install`
   over an existing container, `rename`, `remove` and `restore` refuse ("a backup of '<name>' is
@@ -341,9 +342,17 @@ container's `.l2s` store, so every command that moves or reads a container has t
   container or the host are taken as guest paths. Before this, `install` read a hard-linked
   `/etc/passwd` as empty. A rewritten guest file without a given mode keeps the mode of the file
   it replaces.
-- **restore** and **remove** open a container directory that has no owner read bit (mode 0000) by
-  adding `0o500` to its mode and retrying once; the mode stays changed, since the directory is
-  about to be removed or replaced. A backup does not change modes and reports permission denied.
+- **The container lock** opens a container directory that has no owner read bit (mode 0000) by
+  adding `0o500` to its mode and retrying once. Every command that takes the lock does this:
+  `remove`, `restore`, `rename`, `install` over an existing container and `backup`. The mode stays
+  changed. That matters only where the container stays: after a `rename` or a `backup` the live
+  container keeps the added bits. A backup also adds owner read to every file and directory inside
+  the rootfs before it archives them.
+- **A container path that is a symbolic link** is refused by `remove`, `rename`, `install` and
+  `backup` ("'<name>' is a symbolic link; refusing"), since the lock would not hold on the link
+  and the command would work inside its target. pr-cli never creates such a path; delete the link
+  by hand. `restore` still replaces such a link, moving only the link aside and never touching
+  its target.
 
 ### Container DNS follows the active network
 
@@ -410,7 +419,10 @@ tests and a device run.
 
 The log line of a login (logcat tag `PR`) holds only the container name and the number of
 arguments, never the command, since a secret passed in a command would reach `adb logcat` and bug
-reports. Error and status lines print a URL without its query, fragment and user info, so a token
+reports. The app libraries follow the same rule: `ProotLauncher` and `PrCliCommand` log only the
+pr-cli subcommand and the number of arguments after it (`pr-cli login: 7 arguments`), and no
+pr-cli output line reaches logcat, so the commands of hr and rs and what their guests print stay
+out of it too. Error and status lines print a URL without its query, fragment and user info, so a token
 in a download URL never reaches the output.
 
 Until 2026-11 the arguments were joined with spaces into one `-c` string, which split
