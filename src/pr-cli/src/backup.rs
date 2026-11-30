@@ -12,7 +12,7 @@ use crate::commands_extra::{
     force_remove_dir_all, rewrite_l2s_targets, rootfs_spellings, walk_symlinks,
 };
 use crate::install::unpack_entry;
-use crate::install_marker::{ContainerLock, InstallMarker};
+use crate::install_marker::{symlink_refusal, ContainerLock, InstallMarker};
 use crate::oci::{decompressed_reader, link_inside_root, sanitize_layer_path};
 use crate::shared::is_valid_container_name;
 
@@ -1062,8 +1062,10 @@ fn move_into_place(
                 return Err(e);
             }
         }
-        match ContainerLock::exclusive(&base.join(name), name) {
+        let destination = base.join(name);
+        match ContainerLock::exclusive(&destination, name) {
             Ok(lock) => locks.push(lock),
+            Err(e) if e == symlink_refusal(&destination) => {}
             Err(e) => {
                 release(markers);
                 return Err(e);
