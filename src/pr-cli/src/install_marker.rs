@@ -79,11 +79,11 @@ pub struct ContainerLock {
 
 impl ContainerLock {
     pub fn shared(dir: &Path) -> Result<Option<Self>, String> {
-        lock_container(dir, libc::LOCK_SH, false)
+        lock_container(dir, libc::LOCK_SH)
     }
 
     pub fn exclusive(dir: &Path, name: &str) -> Result<Option<Self>, String> {
-        lock_container(dir, libc::LOCK_EX, true).map_err(|e| {
+        lock_container(dir, libc::LOCK_EX).map_err(|e| {
             if e != BUSY {
                 return e;
             }
@@ -118,27 +118,17 @@ fn open_directory_granting_read(dir: &Path) -> std::io::Result<File> {
     }
 }
 
-fn lock_container(
-    dir: &Path,
-    operation: libc::c_int,
-    grant_read: bool,
-) -> Result<Option<ContainerLock>, String> {
+fn lock_container(dir: &Path, operation: libc::c_int) -> Result<Option<ContainerLock>, String> {
     for _ in 0..CLAIM_ATTEMPTS {
-        let opened = if grant_read {
-            open_directory_granting_read(dir)
-        } else {
-            open_directory(dir)
-        };
-        let file = match opened {
+        let file = match open_directory_granting_read(dir) {
             Ok(file) => file,
-            Err(e)
-                if matches!(
-                    e.raw_os_error(),
-                    Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
-                ) =>
-            {
-                return Ok(None)
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) => {
+                if fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                    return Err(symlink_refusal(dir));
+                }
+                return Ok(None);
             }
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(None),
             Err(e) => return Err(format!("open {}: {}", dir.display(), e)),
         };
         if lock(&file, operation) {
@@ -150,6 +140,13 @@ fn lock_container(
         std::thread::sleep(CLAIM_RETRY_DELAY);
     }
     Err(BUSY.to_string())
+}
+
+pub fn symlink_refusal(dir: &Path) -> String {
+    format!(
+        "'{}' is a symbolic link; refusing",
+        dir.file_name().unwrap_or(dir.as_os_str()).to_string_lossy()
+    )
 }
 
 const CLAIM_ATTEMPTS: u32 = 10;
@@ -250,27 +247,72 @@ mod tests {
     }
 
     #[test]
-    fn a_container_lock_skips_what_is_not_a_directory_and_reports_other_errors() {
-        use std::os::unix::fs::PermissionsExt;
+    fn a_container_lock_skips_what_is_missing_or_not_a_directory() {
         let parent = unique_temp_dir("pr-cli-container-lock");
-        fs::create_dir_all(parent.join("sealed")).expect("create dir");
+        fs::create_dir_all(&parent).expect("create parent");
         fs::write(parent.join("file"), b"x").expect("write file");
-        std::os::unix::fs::symlink("sealed", parent.join("link")).expect("symlink");
-        for name in ["gone", "file", "link"] {
+        for name in ["gone", "file"] {
             assert!(
                 matches!(ContainerLock::shared(&parent.join(name)), Ok(None)),
                 "{}",
                 name
             );
+            assert!(
+                matches!(ContainerLock::exclusive(&parent.join(name), name), Ok(None)),
+                "{}",
+                name
+            );
         }
+        let _ = fs::remove_dir_all(parent);
+    }
+
+    #[test]
+    fn a_container_lock_refuses_a_symbolic_link() {
+        let parent = unique_temp_dir("pr-cli-container-lock-link");
+        fs::create_dir_all(parent.join("real")).expect("create dir");
+        std::os::unix::fs::symlink("real", parent.join("link")).expect("symlink");
+        std::os::unix::fs::symlink("nowhere", parent.join("dangling")).expect("symlink");
+
+        for name in ["link", "dangling"] {
+            let refusal = Some(format!("'{}' is a symbolic link; refusing", name));
+            assert_eq!(
+                ContainerLock::shared(&parent.join(name)).err(),
+                refusal,
+                "{}",
+                name
+            );
+            assert_eq!(
+                ContainerLock::exclusive(&parent.join(name), name).err(),
+                refusal,
+                "{}",
+                name
+            );
+        }
+        let _ = fs::remove_dir_all(parent);
+    }
+
+    #[test]
+    fn a_container_lock_adds_owner_read_once_and_reports_other_errors() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = unique_temp_dir("pr-cli-container-lock-mode");
+        fs::create_dir_all(parent.join("sealed")).expect("create dir");
+        fs::create_dir_all(parent.join("closed/inner")).expect("create dir");
         fs::set_permissions(parent.join("sealed"), fs::Permissions::from_mode(0o000))
             .expect("chmod");
+        fs::set_permissions(parent.join("closed"), fs::Permissions::from_mode(0o000))
+            .expect("chmod");
 
-        let result = ContainerLock::shared(&parent.join("sealed"));
+        let shared = ContainerLock::shared(&parent.join("sealed"));
+        let sealed_mode = fs::metadata(parent.join("sealed")).map(|m| m.mode() & 0o7777);
+        let hidden = ContainerLock::shared(&parent.join("closed/inner"));
 
         fs::set_permissions(parent.join("sealed"), fs::Permissions::from_mode(0o700))
             .expect("chmod back");
-        assert!(matches!(&result, Err(e) if e.starts_with("open ")));
+        fs::set_permissions(parent.join("closed"), fs::Permissions::from_mode(0o700))
+            .expect("chmod back");
+        assert!(matches!(shared, Ok(Some(_))));
+        assert_eq!(sealed_mode.ok(), Some(0o500));
+        assert!(matches!(&hidden, Err(e) if e.starts_with("open ")));
         let _ = fs::remove_dir_all(parent);
     }
 

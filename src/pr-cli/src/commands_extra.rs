@@ -2003,6 +2003,59 @@ mod tests {
     }
 
     #[test]
+    fn backup_handles_a_container_directory_without_owner_read() {
+        let env = TestPrefix::new("pr-cli-backup-no-owner-read");
+        seed_rootfs(&env.legacy().join("deb"));
+        seed_rootfs(&env.containers().join("box/rootfs"));
+
+        for (name, dir, sealed) in [
+            ("deb", env.legacy().join("deb"), 0o000),
+            ("box", env.containers().join("box"), 0o100),
+        ] {
+            let output = env.base.join(format!("{}.tar", name));
+            fs::set_permissions(&dir, fs::Permissions::from_mode(sealed)).expect("chmod");
+
+            let result = command_backup(name, Some(output.to_str().unwrap()));
+
+            let mode = mode_of(&dir);
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod back");
+            assert_eq!(result, Ok(()), "{}", name);
+            assert_eq!(mode, 0o500, "{}", name);
+            assert!(output.is_file(), "{}", name);
+        }
+    }
+
+    #[test]
+    fn remove_and_rename_refuse_a_symlinked_container() {
+        let env = TestPrefix::new("pr-cli-symlinked-container");
+        let elsewhere = env.base.join("elsewhere");
+        seed_rootfs(&elsewhere.join("deb"));
+        seed_rootfs(&elsewhere.join("box/rootfs"));
+        fs::create_dir_all(env.legacy()).expect("legacy dir");
+        fs::create_dir_all(env.containers()).expect("containers dir");
+        std::os::unix::fs::symlink(elsewhere.join("deb"), env.legacy().join("deb"))
+            .expect("symlink");
+        std::os::unix::fs::symlink(elsewhere.join("box"), env.containers().join("box"))
+            .expect("symlink");
+        let refusal = |name: &str| Err(format!("'{}' is a symbolic link; refusing", name));
+
+        assert_eq!(command_remove("deb", false), refusal("deb"));
+        assert_eq!(command_remove("box", false), refusal("box"));
+        assert_eq!(command_rename("deb", "moved"), refusal("deb"));
+
+        for (parent, name) in [(env.legacy(), "deb"), (env.containers(), "box")] {
+            assert!(fs::symlink_metadata(parent.join(name))
+                .unwrap()
+                .is_symlink());
+            assert!(!has_marker(&parent, name), "{}", name);
+        }
+        assert!(fs::symlink_metadata(env.legacy().join("moved")).is_err());
+        assert!(!has_marker(&env.legacy(), "moved"));
+        assert_rootfs(&elsewhere.join("deb"));
+        assert_rootfs(&elsewhere.join("box/rootfs"));
+    }
+
+    #[test]
     fn backup_refuses_while_a_remove_holds_the_lock() {
         let env = TestPrefix::new("pr-cli-backup-remove-lock");
         seed_rootfs(&env.legacy().join("deb"));

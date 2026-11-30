@@ -1102,7 +1102,12 @@ fn fix_elf_execute_bits(rootfs: &str) {
 }
 
 fn archive_cache_path(cache_dir: &str, url: &str) -> String {
-    let name = url.rsplit('/').next().unwrap_or("rootfs.tar.xz");
+    let address = url.split(['?', '#']).next().unwrap_or_default();
+    let after_scheme = address.split_once("://").map_or(address, |(_, rest)| rest);
+    let name = match after_scheme.rsplit_once('/') {
+        Some((_, name)) => name,
+        None => "rootfs.tar.xz",
+    };
     let key = format!("{:x}", Sha256::digest(url.as_bytes()));
     format!("{}/{}-{}", cache_dir, &key[..16], name)
 }
@@ -2444,6 +2449,45 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(server.requests().len(), 1);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn the_archive_cache_name_keeps_no_query_fragment_or_userinfo() {
+        let tmp = unique_temp_dir("pr-cli-cache-name-query");
+        fs::create_dir_all(&tmp).expect("tmp");
+        let cache = tmp.to_string_lossy().into_owned();
+        let plain = archive_cache_path(&cache, "https://a.example/x/rootfs.tar.xz");
+        for url in [
+            "https://a.example/x/rootfs.tar.xz?token=secret",
+            "https://a.example/x/rootfs.tar.xz#token=secret",
+            "https://a.example/x/rootfs.tar.xz?X-Amz-Signature=secret&token=secret#frag",
+            "https://user:token=secret@a.example",
+        ] {
+            let path = archive_cache_path(&cache, url);
+            assert!(!path.contains("secret"), "{}", path);
+            assert!(!path.contains('?') && !path.contains('#'), "{}", path);
+            assert_ne!(path, plain, "{}", url);
+            fs::write(&path, b"BZh9").expect("seed archive");
+            let err = extract_tarball(&path, &tmp.join("dest").to_string_lossy(), None, &[])
+                .expect_err("bzip2 refused");
+            assert!(err.starts_with("read archive "), "{}", err);
+            assert!(!err.contains("secret"), "{}", err);
+        }
+        assert!(
+            archive_cache_path(&cache, "https://a.example/x/rootfs.tar.xz?token=secret")
+                .ends_with("-rootfs.tar.xz")
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn the_archive_cache_name_of_a_url_without_a_query_is_unchanged() {
+        let url = "https://a.example/x/rootfs.tar.xz";
+        let key = format!("{:x}", Sha256::digest(url.as_bytes()));
+        assert_eq!(
+            archive_cache_path("/cache", url),
+            format!("/cache/{}-rootfs.tar.xz", &key[..16])
+        );
     }
 
     #[test]
@@ -3881,6 +3925,27 @@ mod tests {
             assert_eq!(err, BUSY);
             assert!(legacy.join("testdistro/in-progress").exists());
             drop(running);
+        });
+    }
+
+    #[test]
+    fn install_refuses_a_symlinked_container_directory() {
+        with_test_prefix("pr-cli-install-symlinked", GOOD_PLUGIN, |prefix| {
+            seed_good_archive(prefix);
+            let legacy = prefix.join("var/lib/pr/installed-rootfs");
+            let elsewhere = prefix.join("elsewhere");
+            fs::create_dir_all(&elsewhere).expect("elsewhere");
+            fs::write(elsewhere.join("precious"), b"data").expect("seed");
+            drop(InstallMarker::claim(&legacy, "testdistro").expect("mark"));
+            std::os::unix::fs::symlink(&elsewhere, legacy.join("testdistro")).expect("symlink");
+
+            let err = command_install("testdistro", None, None, None).expect_err("refused");
+
+            assert_eq!(err, "'testdistro' is a symbolic link; refusing");
+            assert!(fs::symlink_metadata(legacy.join("testdistro"))
+                .unwrap()
+                .is_symlink());
+            assert_eq!(fs::read(elsewhere.join("precious")).unwrap(), b"data");
         });
     }
 
