@@ -344,3 +344,10 @@ session: no exit outcome is recorded, which is the gap §9.5 describes.
 3. Run 8 with proot's `--sysvipc`. That needs pr-cli to pass the flag, so it belongs in A1's
    harness, or in a one-off debug build of pr-cli on this branch.
 4. Run 5's JIT comparison in the app context.
+
+Follow-ups 1, 2 and 4 need no code (request 006): `scripts/explore/m0-a0.sh <out> f1 f2 f4`
+runs them under run-as. Run 2 uses `--isolated`. Run 1 tries nginx on `127.0.0.1:80`, `80`,
+`127.0.0.1:1023` and `127.0.0.1:1024`, each for 5 s: exit 124 means it bound and kept
+running until `timeout` stopped it. `… app` copies `app-f1.sh` into `m0-nginx` and
+`app-f4.sh` into `m0-node`, to run in each terminal as `sh /root/app-fN.sh >/root/app-fN.out
+2>&1`; `… fetch` collects their output.
