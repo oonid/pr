@@ -1,0 +1,230 @@
+# Container engine M0: feasibility runs
+
+> Part of the container engine exploration (`docs/container-engine-exploration.md`, §12 and
+> §13). Branch `explore/m0-feasibility`, merged into `explore/container-engine`, never `main`.
+
+**Goal:** named, reproducible outcomes for application images on the current pr, before any
+launch, schema or lifecycle code is written. M0 ends when §13's gate holds: an existing
+distribution, one direct short command and one candidate service each have a recorded
+outcome, every failure has a first named cause, and the decisions A1 needs are made.
+
+**Scope:** A0 (the existing install and login path, by hand) and the early network, identity,
+IPC and recovery probes that need no code. A1 (the throwaway direct-launch harness) is
+planned here but starts only after the decisions at the end of this document.
+
+**No code changes in A0.** Images are installed from the app's image field and run from the
+app's terminal, which is the normal untrusted app process. `adb run-as` and `adb shell` are
+used only to observe (process lists), never to run a fixture: their seccomp context differs.
+
+## Fixtures
+
+Verified on 2026-12-12 against Docker Hub: each manifest and config was fetched by digest and
+both hashed to their digests. All are `linux/arm64/v8` OCI image manifests (not indexes) with
+gzip layers only, so pr-cli's zstd refusal does not apply. Pins are manifest digests; install
+them with `docker.io/library/<repo>@sha256:<manifest>`.
+
+| Alias | Manifest (`sha256:`) | Config (`sha256:`) | Layers, compressed | Entrypoint | Cmd | WorkingDir | StopSignal | Ports, volumes |
+|-------|----------------------|--------------------|--------------------|------------|-----|------------|------------|----------------|
+| `m0-busybox` | `a4b7bbbb14a7e50bec3f6cbc4e2560c9b6792a7ae7062637bdfc25793817d4ff` | `dd49c0d573f5889338e0eea7d5ee614e94914f3a576f087e058e1dadd17368cc` | 1, 0.9 MB | — | `["sh"]` | — | — | — |
+| `m0-alpine` | `e233f2058b0628266762f745a2c17e623b418e0090f47d223909d1f9a7d4367e` | `062964a69725bb96611dae2ac911a5a1ab3f8d32fe6f096f267d77f09e55a99c` | 1, 4.1 MB | — | `["/bin/sh"]` | `/` | — | — |
+| `m0-python` | `9cf2fdca7b3dd6082fd160ff5b8664f108c7441e200018a36554b2e8028f45df` | `e75e9b18dfb7545737705492a76e260e4e23082807bc910c3f85f490c6122700` | 4, 17.4 MB | — | `["python3"]` | `/` | — | — |
+| `m0-node` | `286344ef340c151df65af44a8c8cf2996c1783073d49b88fabcf90a56ea82023` | `fd6e7c5e242aaf648004a761573a2b930792eb46b1be852862b595dfdaa11b36` | 4, 61.2 MB | `["docker-entrypoint.sh"]` | `["node"]` | `/` | — | — |
+| `m0-nginx` | `4bd7abff67b3541b9f2ff905196b1f29d204c167c238af6f05f49f2fb061788f` | `1d470c503b923f348600398423c1cd4b0bb0681cc53336ad286704e8df448f82` | 8, 28.7 MB | `["/docker-entrypoint.sh"]` | `["nginx","-g","daemon off;"]` | `/` | `SIGQUIT` | 80/tcp |
+| `m0-redis` | `52d1ea8a654b10f06af3ecda4e9dbcd035c7868b5c49ee7975de917f81de13db` | `eab78b9649d5ca8b91192621c91136c9c1465a81338fb686fbc02bac4dd851ae` | 7, 16.9 MB | `["docker-entrypoint.sh"]` | `["redis-server"]` | `/data` | — | 6379/tcp, `/data` |
+| `m0-postgres` | `e5f8ac607c7d44a0da3a42712a3e978b75fb1757e9f3e1488cd0cca4dbec76e9` | `952102c847d67f9a4237d6398f04f5bcfcdfb2c33cbdc3fbc3175fba22bd2bda` | 9, 115.2 MB | `["docker-entrypoint.sh"]` | `["postgres"]` | `/` | `SIGINT` | 5432/tcp, `/var/lib/postgresql/data` |
+| `m0-ubuntu` | `7e7957462d7b6db141de67623f46135d82a6bc131bc2ff369aedfccfa91c0a1b` | `bbf0c3acf77c22871590aa7e904b993b20c780696ecf5aa7c04ca1fc0ed1496d` | 2, 41.1 MB | — | `["/bin/bash"]` | — | — | — |
+
+No fixture sets `User`. Image `Env`, other than `PATH` (which `/bin/sh -l` sets from the
+guest's own profile):
+
+| Alias | Env to export by hand |
+|-------|-----------------------|
+| `m0-python` | `LANG=C.UTF-8 PYTHON_VERSION=3.13.18` |
+| `m0-node` | `NODE_VERSION=22.23.5 YARN_VERSION=1.22.22` |
+| `m0-nginx` | `NGINX_VERSION=1.30.8 PKG_RELEASE=1 DYNPKG_RELEASE=1 NJS_VERSION=1.0.2 NJS_RELEASE=1 ACME_VERSION=0.4.2` |
+| `m0-redis` | `REDIS_VERSION=7.4.12` |
+| `m0-postgres` | `LANG=en_US.utf8 PG_MAJOR=17 PG_VERSION=17.12 GOSU_VERSION=1.20 PGDATA=/var/lib/postgresql/data` |
+
+`PYTHON_SHA256`, `GPG_KEY`, `PG_SHA256` and `DOCKER_PG_LLVM_DEPS` are build-time values the
+running programs do not read; they are left out. Distroless and scratch fixtures (§12 A) are
+not built yet; they belong to A1, where shell-free launch is the question.
+
+## Before the runs
+
+1. Install the trunk's APK (`explore/container-engine`; its binaries equal `main`'s at
+   `4ee2873`). Record the device facts in the template below, masked as AGENTS.md requires.
+2. Stock settings: no developer-option process limits changed, default battery policy, the
+   app not exempted from optimization unless a run says so. Wi-Fi, no VPN.
+3. Free space: about 300 MB compressed downloads plus the extracted roots; check
+   `Settings > Storage` before and after.
+4. No real secrets anywhere. PostgreSQL and Redis use throwaway passwords on loopback.
+
+## A0 runs
+
+Each run: install from the image field (reference and alias from the table), wait for
+"Finished", check that the list shows the alias as installed, and record the install outcome
+and time. Open the container's terminal (Login) and type the commands below in it. The app
+runs one terminal per container, so a service runs in the background of that terminal (`&`,
+output to a log file) and its client runs in the foreground. Record each step's output, exit
+code and anything unexpected.
+
+A second proot tracer on the same rootfs, as an auxiliary command would be, cannot be started
+from the app yet. Where a run marks a step **(diagnostic)**, it can be tried with
+`adb shell run-as id.or.oo.pr files/usr/bin/pr-cli login <alias> -- '<command>'`; record it
+as a `run-as` result, separate from the app results.
+
+### 1. `m0-ubuntu` — distribution control
+
+```sh
+apt-get update && apt-get install -y --no-install-recommends curl; echo "exit=$?"
+id; uname -r; echo "$PATH"
+exit
+```
+
+Log in again and check `curl --version`. Expected: everything as with the catalog Ubuntu.
+
+### 2. `m0-busybox` — direct short command
+
+```sh
+/bin/busybox printf '%s' ok; echo " exit=$?"
+sh -c 'exit 7'; echo "exit=$?"
+/bin/busybox printf '%s' ok </dev/null >/root/out; echo "exit=$?"; cat /root/out
+```
+
+Expected: `ok exit=0`, `exit=7`, `ok`. Note any login error first: the image has no
+distribution setup, so this run also measures how login copes with a minimal root.
+
+### 3. `m0-alpine` — interactive and persistence
+
+```sh
+echo persist > /root/a0; apk add --no-cache htop; echo "exit=$?"
+exit
+```
+
+Log in again: `cat /root/a0; htop --version`. Then press the terminal's End on a running
+`sleep 300` and check in `adb shell ps -A -o PID,PPID,NAME | grep -E 'proot|sleep'` that
+nothing remains.
+
+### 4. `m0-python` — compiled program with image env
+
+```sh
+export LANG=C.UTF-8 PYTHON_VERSION=3.13.18; cd /
+python3 -c 'import json, sqlite3, ssl, sys, os; print(sys.version.split()[0], os.getcwd(), os.environ["LANG"])'; echo "exit=$?"
+python3 -c 'raise SystemExit(7)'; echo "exit=$?"
+```
+
+Expected: `3.13.18 / C.UTF-8`, `exit=0`, `exit=7`.
+
+### 5. `m0-node` — entrypoint script and JIT
+
+```sh
+export NODE_VERSION=22.23.5 YARN_VERSION=1.22.22; cd /
+docker-entrypoint.sh node -e 'console.log(process.version)'; echo "exit=$?"
+time node -e 'let s=0;for(let i=0;i<1e8;i++)s+=i;console.log(s)'
+time node --jitless -e 'let s=0;for(let i=0;i<1e8;i++)s+=i;console.log(s)'
+```
+
+Expected: `v22.23.5`; both loops print `4999999950000000`. Record both times, or the first
+error (a seccomp or executable-memory failure is a result, not a setup problem).
+
+### 6. `m0-nginx` — candidate service, ports and stop signal
+
+```sh
+export NGINX_VERSION=1.30.8 PKG_RELEASE=1 DYNPKG_RELEASE=1 NJS_VERSION=1.0.2 NJS_RELEASE=1 ACME_VERSION=0.4.2; cd /
+/docker-entrypoint.sh nginx -g 'daemon off;'
+```
+
+Record what happens with the default port 80 (expected: a bind error on Android; record the
+exact message). Then:
+
+```sh
+sed -i 's/listen  *80;/listen 127.0.0.1:8080;/; /listen  *\[::\]:80;/d' /etc/nginx/conf.d/default.conf
+sed -i 's/^worker_processes .*/worker_processes 1;/' /etc/nginx/nginx.conf
+/docker-entrypoint.sh nginx -g 'daemon off;' >/root/nginx.log 2>&1 &
+sleep 2; wget -qO- http://127.0.0.1:8080/ | head -3
+nginx -g 'daemon off;'; echo "exit=$?"
+kill -QUIT "$(cat /run/nginx.pid)"; wait; echo "exit=$?"; tail -5 /root/nginx.log
+```
+
+Expected: the welcome page; the second nginx fails with "Address in use" and a nonzero exit;
+the first exits after SIGQUIT. Start it again the same way and check it binds again. Count
+processes while it runs: `adb shell ps -A -o PID,PPID,NAME | grep -E 'proot|nginx'`.
+**(diagnostic)** With nginx running in the app, `wget -qO- http://127.0.0.1:8080/` through
+`run-as` checks that a second tracer reaches it.
+
+### 7. `m0-redis` — service with data and identity
+
+```sh
+export REDIS_VERSION=7.4.12; cd /data
+docker-entrypoint.sh redis-server --bind 127.0.0.1 --port 6380 --save 1 1 >/root/redis.log 2>&1 &
+sleep 2; redis-cli -p 6380 ping; redis-cli -p 6380 set a0 kept; redis-cli -p 6380 shutdown
+wait; echo "exit=$?"; tail -5 /root/redis.log
+```
+
+Start it again the same way and `redis-cli -p 6380 get a0` (expected `kept`). The entrypoint switches to
+the `redis` user when it runs as root; record whether that step succeeds under fake root, and
+`ls -ln /data` afterwards.
+
+### 8. `m0-postgres` — identity and IPC
+
+```sh
+export LANG=en_US.utf8 PG_MAJOR=17 PG_VERSION=17.12 GOSU_VERSION=1.20 PGDATA=/var/lib/postgresql/data; cd /
+POSTGRES_PASSWORD=a0-throwaway docker-entrypoint.sh postgres -c listen_addresses=127.0.0.1 -c port=55432 -c max_connections=10 >/root/pg.log 2>&1 &
+sleep 15; tail -20 /root/pg.log
+```
+
+Record the first failure, if any, by phase: the entrypoint's user switch, `initdb`'s root
+check, shared memory (SysV or POSIX), or the server start. If it starts:
+
+```sh
+PGPASSWORD=a0-throwaway psql -h 127.0.0.1 -p 55432 -U postgres -c 'create table t(x int); insert into t values (1);'
+kill -INT "$(head -1 /var/lib/postgresql/data/postmaster.pid)"; wait; echo "exit=$?"
+```
+
+Start it again the same way and `select * from t` (expected one row). Count processes while it runs.
+Changing one factor at a time (explicit user, shared memory settings) is a follow-up run, not
+part of the first pass.
+
+## Early recovery probe
+
+With `m0-nginx` running in the background of its terminal (run 6), do each of these once, restarting nginx
+between them, and record which processes survive (`adb shell ps -A -o PID,PPID,NAME | grep
+-E 'proot|nginx'`) and what the app shows when reopened:
+
+1. End in the terminal.
+2. Swipe the app away from recents.
+3. Stop from the notification's foreground-service Task Manager, where the device offers it.
+4. Force stop in app settings.
+
+## Result template
+
+One block per run, in `## Results` below. No serials, full model names or secrets.
+
+```text
+Run / alias / manifest digest:
+APK build (branch, commit) / Android release and SDK / ABI, kernel, page size / SELinux context:
+Install: outcome, time, inspect-install or list state:
+Commands as typed (env exported, cwd):
+Output / exit code or signal / latency:
+Processes while running (count by name) / survivors after stop:
+First failure: phase, message, syscall if known:
+Notes:
+```
+
+## Decisions before A1
+
+These are needed before the throwaway direct-launch harness is written (§12 A1):
+
+1. **Where the harness lives.** A debug-only entry in the app, an instrumented test in
+   `:proot-engine`, or a hidden pr-cli subcommand on the exploration branch. It must run in
+   the normal app process.
+2. **Trust and binds.** Which fixtures count as trusted, and which host paths the minimal bind
+   set includes (§10.2).
+3. **Identity.** Whether A1 keeps fake root only, or also tries an emulated uid for the
+   images whose entrypoints switch users (Redis, PostgreSQL).
+4. **Outcomes.** Which A0 results A1 must reproduce, and what counts as a pass for a
+   shell-free launch (distroless and scratch fixtures, built in A1 preparation).
+
+## Results
+
+(filled in per run)
