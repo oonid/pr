@@ -12,6 +12,8 @@ outcome, every failure has a first named cause, and the decisions A1 needs are m
 IPC and recovery probes that need no code. A1 (the throwaway direct-launch harness) is
 planned here but starts only after the decisions at the end of this document.
 
+**Agreed 2026-12-12:** A0 runs as written below.
+
 **No code changes in A0.** Images are installed from the app's image field and run from the
 app's terminal, which is the normal untrusted app process. `adb run-as` and `adb shell` are
 used only to observe (process lists), never to run a fixture: their seccomp context differs.
@@ -213,17 +215,41 @@ Notes:
 
 ## Decisions before A1
 
-These are needed before the throwaway direct-launch harness is written (§12 A1):
+These are needed before the throwaway direct-launch harness is written (§12 A1). Each has a
+recommendation; A0 results can change it.
 
-1. **Where the harness lives.** A debug-only entry in the app, an instrumented test in
-   `:proot-engine`, or a hidden pr-cli subcommand on the exploration branch. It must run in
-   the normal app process.
-2. **Trust and binds.** Which fixtures count as trusted, and which host paths the minimal bind
-   set includes (§10.2).
-3. **Identity.** Whether A1 keeps fake root only, or also tries an emulated uid for the
-   images whose entrypoints switch users (Redis, PostgreSQL).
-4. **Outcomes.** Which A0 results A1 must reproduce, and what counts as a pass for a
-   shell-free launch (distroless and scratch fixtures, built in A1 preparation).
+1. **Where the harness lives.** Options: a debug-only entry in the app, an instrumented test
+   in `:proot-engine`, or a hidden pr-cli subcommand on the exploration branch. It must run
+   in the normal app process.
+   *Recommended:* an instrumented test in `:proot-engine` (`src/androidTest`, beside the PTY
+   contract tests). The test APK is a normal untrusted app process with the app seccomp
+   filter, and already carries `libproot.so` and `libproot-loader.so` in its native library
+   directory (`useLegacyPackaging = true`). It leaves the app's UI and pr-cli's commands
+   untouched and is removed with the branch. The test APK sets no target SDK today: the
+   harness branch sets `testOptions.targetSdk = 35` and checks it in the built APK, since
+   §12 requires the production target. The harness extracts a fixture with pr-cli's
+   existing install into the test APK's own files, then starts proot with explicit argv,
+   cwd, env and binds.
+2. **Trust and binds.**
+   *Recommended:* trusted means exactly the digests pinned above, plus the distroless and
+   scratch fixtures once built and pinned. The bind set follows §10.2's `minimal-binds`:
+   the guest root, the loader and stdio only, then `/dev/null`, `/dev/zero`,
+   `/dev/urandom`, `/proc`, `/sys`, `/dev/shm`, `/tmp` and `/etc/resolv.conf` added one at a
+   time, each only after a fixture fails without it, recording which fixture needed it. No
+   app data, app prefix, cache or shared storage. Sentinel files in the app's files and
+   cache directories check that nothing outside the plan is reachable.
+3. **Identity.**
+   *Recommended:* fake root only (`-0`) in A1, as pr does today. Emulated uid becomes a
+   separate follow-up run only if A0 shows the Redis or PostgreSQL entrypoint failing at its
+   user switch, and only after checking that the proot build supports it.
+4. **Outcomes.**
+   *Recommended:* A1 runs BusyBox (short command and exit 7), Python (compiled program with
+   image env) and nginx (service on 127.0.0.1:8080 with SIGQUIT stop), each through the
+   shell path and the direct path with the same image and config. A pass is identical
+   stdout, exit code or signal, and readiness between the two, and the A0 result reproduced.
+   Shell-free passes when the scratch probe (static, rootfs holding only `/probe`) prints
+   its expected line and exits with its expected code, and the distroless probe also shows
+   which library it loaded.
 
 ## Results
 
