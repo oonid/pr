@@ -258,14 +258,22 @@ recommendation; A0 results can change it.
    app data, app prefix, cache or shared storage. Sentinel files in the app's files and
    cache directories check that nothing outside the plan is reachable.
 3. **Identity.**
-   *Recommended:* fake root only (`-0`) in A1, as pr does today. Emulated uid becomes a
-   separate follow-up run only if A0 shows the Redis or PostgreSQL entrypoint failing at its
-   user switch, and only after checking that the proot build supports it.
+   *Recommended (revised after request 006):* fake root (`-0`) in A1, as pr does today.
+   Redis's entrypoint fails at its privilege drop under fake root (`setpriv: keep process
+   capabilities failed`), so A1 runs Redis twice: through the entrypoint, expecting that
+   failure, and with the direct argv `redis-server …`, which skips the drop as an explicit
+   launch would. Whether proot's `fake_id0` should also answer the capability calls `setpriv`
+   makes is a separate NEEDS RESEARCH item, a proot change outside the harness. Emulated uid
+   stays deferred.
 4. **Outcomes.**
    *Recommended:* A1 runs BusyBox (short command and exit 7), Python (compiled program with
    image env) and nginx (service on 127.0.0.1:8080 with SIGQUIT stop), each through the
    shell path and the direct path with the same image and config. A pass is identical
    stdout, exit code or signal, and readiness between the two, and the A0 result reproduced.
+   After A0 and request 006, A1 also runs Redis through its entrypoint and with direct argv
+   (decision 3), and PostgreSQL with proot's `--sysvipc` (follow-up 3). These are
+   compatibility probes: their outcomes are recorded, and they do not gate A1. The shell-path
+   baseline is `login --isolated`.
    Shell-free passes when the scratch probe (static, rootfs holding only `/probe`) prints
    its expected line and exits with its expected code, and the distroless probe also shows
    which library it loaded.
@@ -330,8 +338,8 @@ session: no exit outcome is recorded, which is the gap §9.5 describes.
 - **IPC (§12 A):** PostgreSQL needs SysV shared memory. Our proot has `--sysvipc`
   emulation, but pr-cli does not pass it.
 - **Identity:** PostgreSQL's entrypoint passed its switch to `postgres` and `initdb`'s root
-  check under fake root. Redis's switch was not reached. A1 keeps fake root only (decision 3
-  stands) unless follow-up 2 shows Redis failing there.
+  check under fake root. Redis's entrypoint fails at its privilege drop (follow-up 2 below),
+  so decision 3 is revised.
 - **Image env:** exporting `Env` by hand was enough everywhere; nothing depended on a value
   login sets.
 
@@ -347,7 +355,30 @@ session: no exit outcome is recorded, which is the gap §9.5 describes.
 
 Follow-ups 1, 2 and 4 need no code (request 006): `scripts/explore/m0-a0.sh <out> f1 f2 f4`
 runs them under run-as. Run 2 uses `--isolated`. Run 1 tries nginx on `127.0.0.1:80`, `80`,
-`127.0.0.1:1023` and `127.0.0.1:1024`, each for 5 s: exit 124 means it bound and kept
-running until `timeout` stopped it. `… app` copies `app-f1.sh` into `m0-nginx` and
+`127.0.0.1:1023` and `127.0.0.1:1024`, each for 5 s. BusyBox's `timeout` returns the
+child's status, and nginx exits 0 on SIGTERM: a port that bound shows exit 0 after about 5 s,
+one that failed shows exit 1 at once with an `[emerg]` line. `… app` copies `app-f1.sh` into `m0-nginx` and
 `app-f4.sh` into `m0-node`, to run in each terminal as `sh /root/app-fN.sh >/root/app-fN.out
 2>&1`; `… fetch` collects their output.
+
+### Follow-ups, 2026-12-12 (request 006)
+
+Run by the operator from commit `7fc2eb7` on the same phone and APK as request 005; raw
+outputs in `~/nomad-requests/006-device-a0-followups.result.md`. Both app outputs start with
+`untrusted_app_34`, `Seccomp: 2`.
+
+| Follow-up | run-as | App | Finding |
+|-----------|--------|-----|---------|
+| 1. Low ports (nginx, 5 s each) | `127.0.0.1:80` bound; `80` (all addresses) bound; `127.0.0.1:1023` failed with `bind() … (13: Permission denied)`; `127.0.0.1:1024` bound. The run took 15 s: three ports × 5 s, and 1023 failed at once | Identical | Port 80 binds from the app on this device but 1023 does not, so the limit is not a plain `< 1024` rule. `/proc/sys/net/ipv4/ip_unprivileged_port_start` cannot be read from the app (EACCES), and the cause is not known yet. pr's proot does not rewrite ports here: `port_switch` needs proot's `-p`, which pr-cli never passes, and `portmap` is not wired in. The run-as stderr artifact from 005 is confirmed: with the error log in a file, run-as matches the app |
+| 2. Redis, `login --isolated` | `/data` is the image's own, empty, and the entrypoint returns within seconds instead of 302. Redis still never listens: the log holds one line, `setpriv: keep process capabilities failed: Operation not permitted` | — | The `/data` binds were the cause of 005's walk, and `--isolated` removes them. The next failure is the entrypoint's privilege drop: `setpriv` asks for a capability operation the app's UID is not allowed. Fake root answers the uid calls but not that one |
+| 4. Node JIT | `node -e 0` 0.18 s. Loop with JIT 6.26 s real (1.48 user, 2.61 sys), `--jitless` 5.50 s (1.89 user, 2.22 sys) | `node -e 0` 0.10 s. Loop with JIT 14.00 s real (4.82 user, 3.41 sys), `--jitless` 15.46 s (8.51 user, 2.06 sys) | The JIT works in the app context: correct output, no seccomp or executable-memory error. Startup is not the cost. The loop's wall time is two to three times its user plus system time, varies between runs (005: 7.50 s and 10.34 s under run-as), and the JIT barely helps. That points at time spent outside the guest's own CPU, probably in proot's tracing, which runs without seccomp acceleration (`PROOT_NO_SECCOMP=1`). Performance belongs to §12 D, not to A1 |
+
+**Status of the follow-ups:** 1, 2 and 4 are answered. 3 (PostgreSQL with `--sysvipc`)
+moves into A1's harness. Two items are new and outside A1: the cause of the low-port
+behaviour (a few more ports plus `logcat` for SELinux denials would narrow it down, under
+§12 D), and the Node timing.
+
+**For A1:** listeners stay on configured high loopback ports, as §10.3 already proposes;
+port 80 working on one device is not a basis for promising low ports. Redis joins the
+fixture set in two variants (decision 3). `--isolated` is the existing login closest to
+`minimal-binds` and is the shell-path baseline A1 compares against.
