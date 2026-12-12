@@ -61,6 +61,23 @@ not built yet; they belong to A1, where shell-free launch is the question.
    `Settings > Storage` before and after.
 4. No real secrets anywhere. PostgreSQL and Redis use throwaway passwords on loopback.
 
+## Running A0 by script
+
+The app has no entry point `adb` can drive, so `scripts/explore/m0-a0.sh <output-dir>` runs
+runs 1–8 from a host with `adb`: it installs each fixture with
+`adb shell run-as id.or.oo.pr files/usr/bin/pr-cli install …`, pushes the guest script for
+each step from `scripts/explore/m0-a0/` into the container's `/root`, runs it with
+`pr-cli login <alias> -- 'sh /root/<script>'`, and samples processes while services run.
+`PROOT_TMP_DIR` is set to the app's cache directory, as the app sets it; guest DNS falls back
+to the public resolvers because `APP_DNS_SERVERS` is not set. Output goes to one file per run
+in the output directory; `facts` records the device facts and `cleanup` removes every
+`m0-*` container and clears the download cache.
+
+These results are **`run-as` context**: no app seccomp filter (AGENTS.md). Manual steps in
+the app's terminal (run 2 and run 6 as written below) and the recovery probe give the app
+context, and comparing them with the script's results shows whether the `run-as` results
+stand in for the app on this device.
+
 ## A0 runs
 
 Each run: install from the image field (reference and alias from the table), wait for
