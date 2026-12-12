@@ -6,7 +6,8 @@ source inventory and comparisons. Sections 8–15 give the revised design and re
 
 - **Source basis:** original pr inventory at `baf4672` (2026-11-29), with targeted checks of the
   working sources at `9af9c36` during the follow-up. Consumers were read at hr `549c413` and rs
-  `049660f`. Appendix A records the external baselines.
+  `049660f`. Appendix A records the external baselines. [Progress](#progress) records changes
+  since, checked against `main` at `4ee2873` (2026-12-12).
 - **Method:** source reading and public image metadata review. Device observations in the
   inventory come from existing project records. The follow-up experiments are proposals
   requiring separate agreement.
@@ -25,6 +26,48 @@ The source inventory also uses **doc** for documented claims, **impl** for imple
 **test** for existing automated tests and **device** for recorded Android runs. Strategy labels
 such as **REUSE**, **EXTEND**, **BORROW** and **EXPERIMENT** describe what could be done with that
 evidence. `path:line` references in the source inventory refer to its original baseline.
+
+## Progress
+
+The exploration lives on `explore/container-engine`, its own trunk. `main` is only read
+from: it is merged into the trunk at milestone boundaries, never the other way. Each
+milestone is a short branch from the trunk with a pull request back into it, merged once its
+evidence holds, before the next milestone starts. Each milestone pull request updates its row
+below, its row in §13 and the review items it settles in §15. Whether and how the trunk reaches
+`main` is decided after M4.
+
+| Step | Status | Evidence |
+|------|--------|----------|
+| Report | Done, 2026-11-30 | This document, `118697f` |
+| Trunk | Done, 2026-12-12 | `main` merged at `4ee2873`; CI runs on pull requests into `explore/**` |
+| M0 — feasibility and decisions | Not started | §12 A0/A1 and the network, identity, IPC and recovery probes need agreement and device runs |
+| M1 — capture config at install | Partly done on `main` | Install inspection and image provenance, `fee584f` and `4ee2873`; see below |
+| M2–M7 | Not started | §13 |
+
+**Install inspection on `main`.** `pr-cli inspect-install <alias> --json` is read-only. It
+reports `ready`, `busy`, `interrupted` or `absent` for an alias across the OCI and legacy
+layouts, with JSON schema version 1, and returns `INVALID_ALIAS` or
+`INSTALL_INSPECTION_FAILED` with a nonzero exit status on failure
+(`src/pr-cli/src/inspect_install.rs`). For an OCI install it also returns the normalized
+reference, the selected architecture and the recorded provenance. An OCI install now records
+in `containers/<alias>/manifest.json` (`OciInstallProvenance`, `install_model.rs`):
+
+- `manifest_digest`: the selected platform manifest, computed from the bytes received and
+  checked against the pin when the reference is pinned;
+- `index_digest`: the top-level index, when the reference resolved through one;
+- `os` and `variant`: from the image config, falling back to the selected index entry.
+
+Records written before this change have no `provenance` field and read as unknown. The
+record survives a tag move and `clear-cache` (`oci_provenance_survives_tag_change_and_cache_clear`).
+This settles part of §8.2 (pr owns installed/partial/busy inspection and records the verified
+digest and platform) and of the `inspect` gap in §5, for install state only.
+
+**Still open for M1** against the §8.7 decision: the config descriptor and its digest, the
+ordered layer descriptors and sizes, media types, the requested platform, the raw index,
+manifest and config bytes, and the image defaults a launch needs (`Entrypoint`, `Cmd`, `Env`,
+`WorkingDir`, `User`, `StopSignal`, `ExposedPorts`). The installer parses only `os`,
+`architecture` and `variant` from the config. Schema version 1 was settled before the M0
+pilot data that §13 asked for; later fields must extend it compatibly or raise the version.
 
 ## 1. Executive summary
 
@@ -131,7 +174,7 @@ cache/                                       PROOT_TMP_DIR (proot's temp files, 
 | Whiteouts | `.wh.<name>` and the opaque `.wh..wh..opq`. Other aufs metadata names and `.`/`..` targets are ignored. A change of file type replaces the old path (`oci.rs:988-1064`; commit `32f1d1b`) | impl+test |
 | Hard links | Stored once as link2symlink chains in `<rootfs>/.l2s` (`oci.rs:718-912`). A fresh Ubuntu takes about 130 MB instead of about 1.2 GB (README) | impl+test+device (hardlink suite, 10 tests, in the 91/91 run) |
 | Post-install setup | `resolv.conf` from the active network's DNS, `hosts`, `environment`, Android uid/gid entries in `passwd`/`group`, fake `/proc` files (`install.rs:1158-1458`). OCI installs skip the per-distribution hook (`write_config_files(&rootfs, None)`, `install.rs:831`). A rootfs without `/etc` is refused (`install.rs:827-829`) | impl+test |
-| Installation metadata | `containers/<alias>/manifest.json` = `install_name`, `source_kind`, `original_source_reference`, `normalized_source_reference`, `selected_architecture`, `created_at` (`install_model.rs:137-163`). No digests, no config. `InstallDescriptor`/`InstallSource` (`install_model.rs:7-135`) are re-exported (`lib.rs:17`) but unused | impl+test |
+| Installation metadata | `containers/<alias>/manifest.json` = `install_name`, `source_kind`, `original_source_reference`, `normalized_source_reference`, `selected_architecture`, `created_at` (`install_model.rs:137-163`). No digests, no config. Since `fee584f` it also records manifest and index digests, OS and variant; still no config ([Progress](#progress)). `InstallDescriptor`/`InstallSource` (`install_model.rs:7-135`) are re-exported (`lib.rs:17`) but unused | impl+test |
 | Partial installs | A marker file plus `flock` tells "busy" from "interrupted"; a later install or remove takes over and deletes the leftovers (`install_marker.rs`; `install.rs:605-693`). The app removes a cancelled install by alias (`DistroOperations.kt`). *(branch only)* The branch also cleans up a cancelled custom install without an alias | impl+test |
 
 ### 3.4 The execution path
@@ -319,7 +362,7 @@ These stay as they are (§17 of the brief: preserve the distribution experience)
 | `ps` / status | `SessionManager.running` lists session keys | Map containers to sessions; exit code; start and end times | EXTEND |
 | `stop` / `kill` | End: SIGTERM+SIGCONT, wait, kill | Image `StopSignal`; a stop timeout per container | EXTEND |
 | Restart policy | None | Revisit after recovery is validated and a consumer requires it | DEFER |
-| `inspect` | `list -v` prints text | JSON output | REFACTOR |
+| `inspect` | `list -v` prints text. Since `fee584f`, `inspect-install --json` reports install state and provenance ([Progress](#progress)) | JSON output for config and runtime state | REFACTOR |
 | Port publishing | No managed publishing. The `port_switch` extension can shift low ports | Compare application settings, syscall rewriting and proxying (§10.3) | EXPERIMENT |
 | Volumes | `--custom-bind` | Named volume directories | EXTEND |
 | CPU and memory limits | None | Enforcement impossible; measurement possible | UNSUPPORTED (enforcement), EXTEND (measurement) |
@@ -1869,7 +1912,7 @@ out of the uncertain loader path.
 | Milestone | Proposed work | Evidence required to proceed |
 |-----------|---------------|------------------------------|
 | M0 — feasibility and decisions | Agree on A0/A1 and early network, identity, IPC and recovery probes. Record fixture/device facts and open decisions | **NEEDS TEST** — named outcomes from an existing distro, direct short command and candidate service. Document why failures occur. Initial security boundary reviewed |
-| M1 — capture config at install | Reuse installer. Persist verified provenance and raw defaults for app-profile work. Add only the install/inspect metadata needed by the chosen consumer | **DECISION** — schema after pilot data. Old install/reset/cache paths and legacy records pass contract regressions |
+| M1 — capture config at install | Reuse installer. Persist verified provenance and raw defaults for app-profile work. Add only the install/inspect metadata needed by the chosen consumer. **Partly done on `main`**: install inspection, manifest/index digests and platform; config and defaults remain ([Progress](#progress)) | **DECISION** — schema after pilot data. Old install/reset/cache paths and legacy records pass contract regressions |
 | M2 — structured foreground/default launch | Validate config, basic minimal binds, guest env separation and direct argv/cwd execution. Support only proven features and typed failures | **NEEDS TEST** — A launch and exposure checks, including shell-free fixtures before claiming shell-free support |
 | M3 — supervised lifecycle | Main and auxiliary generation model, locks, bounded logs, observed exits and stop/recovery semantics using existing Android sessions | **NEEDS TEST** — C passes, including races, drain and no unsafe delete or signal on ambiguous recovery |
 | M4 — embed with a consumer | Pilot hr gateway and install inspection. Validate rs regression and let rs adopt useful pieces independently | **NEEDS TEST** — E verifies a real reduction in duplicated lifecycle glue with consumer behavior preserved |
@@ -1916,7 +1959,7 @@ retains the applicable licenses (§9.4).
 | 6. Command semantics | **DECISION** — internal launch, managed start/exec and existing independent distribution login | §9.3 |
 | 7. Ownership | **DECISION** — storage and runtime owners per record. **NEEDS TEST** — lock/lease interoperability and crash hand-off | §9.1–9.2 |
 | 8. Recovery | **CONFIRMED** — task stop gives no app callback. **NEEDS TEST** — survivors, process identity and attribution | §9.5, C |
-| 9. OCI | **CONFIRMED** — descriptor and DiffID semantics. **NEEDS RESEARCH** — verifier and selection gaps | §8.7 |
+| 9. OCI | **CONFIRMED** — descriptor and DiffID semantics; manifest and index digests recorded since `fee584f`. **NEEDS RESEARCH** — verifier and selection gaps | §8.7, [Progress](#progress) |
 | 10. Environment | **CONFIRMED** — current first tracee inherits runtime environment. **NEEDS TEST** — separated guest stack/env and dynamic library lookup | §10.1, A |
 | 11. Eviction | **DECISION** — retain provenance, distinguish disposable from explicit retention. **NEEDS TEST** — concurrent reclamation | §8.6, B |
 | 12. Materialization | **NEEDS TEST** — A/B cost and correctness. **DEFER** — CoW | §8.5, B |
