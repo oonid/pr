@@ -60,6 +60,8 @@ not built yet; they belong to A1, where shell-free launch is the question.
 3. Free space: about 300 MB compressed downloads plus the extracted roots; check
    `Settings > Storage` before and after.
 4. No real secrets anywhere. PostgreSQL and Redis use throwaway passwords on loopback.
+5. In a fresh clone or worktree, run `git submodule update --init --recursive` before
+   building: the APK build needs `vendor/termlib`.
 
 ## Running A0 by script
 
@@ -270,4 +272,75 @@ recommendation; A0 results can change it.
 
 ## Results
 
-(filled in per run)
+### A0, 2026-12-12 (request 005)
+
+Run by the operator over `adb` from commit `21e087c` (`explore/m0-feasibility`): steps 1–8 of
+request 005; cleanup not run, so the `m0-*` containers stay for A1. Raw outputs are in
+`~/nomad-requests/005-device-a0.result.md` in the agent box; device identifiers are masked
+there and left out here.
+
+**Device:** Samsung, Android 17 (SDK 37), arm64-v8a, GKI kernel 6.6 (android15), 4 KiB
+pages. App: debug build, targetSdk 35. Contexts: the app process `untrusted_app_34`
+(`Seccomp: 2`, one filter); the script `runas_app`. Wi-Fi, stock settings, 239 GB free.
+
+| Run | Fixture | Context | Outcome | First named cause, if not a pass |
+|-----|---------|---------|---------|----------------------------------|
+| 1 | Ubuntu 26.04 | run-as | **Pass**: `apt-get update`, `curl` installed (24 packages, 40 s) and present at the next login; `uname -r` is `6.17.0-pr`; `id` is root with the Android groups | — |
+| 2 | BusyBox | run-as and app | **Pass**, identical in both: `ok exit=0`, `exit=7`, redirect with closed stdin | — |
+| 3 | Alpine 3.22 | run-as | **Pass**: `apk add htop` and `/root/a0` present at the next login | — |
+| 4 | Python 3.13 | run-as | **Pass**: `3.13.18 / C.UTF-8` with `json`, `sqlite3`, `ssl`; `SystemExit(7)` gives 7 | — |
+| 5 | Node 22 | run-as | **Pass**: entrypoint script prints `v22.23.5`; JIT works. Hot loop 7.50 s real (1.66 user, 3.47 sys) against 10.34 s `--jitless` (4.48 user, 3.41 sys) | — |
+| 6 | nginx | run-as and app | **Pass** on 127.0.0.1:8080: page served, a second instance fails with `bind() … (98: Address in use)` and exits 1 (app), SIGQUIT stops master and worker with exit 0 (both), a second proot tracer on the same rootfs reaches it (run-as) | Port 80 **not reached**: in run-as nginx stopped first at `open() "/var/log/nginx/error.log" failed (13: Permission denied)` |
+| 7 | Redis 7.4 | run-as | **Fail**: never answered on 6380 within the script's windows; the second start took 302 s | The guest's `/data` (Redis's `WorkingDir` and `VOLUME`) is filled by login's default binds of `/data/app`, `/data/dalvik-cache` and the app directory under `/data/data` and `/data/user/0` (`shared.rs:470-490`). The entrypoint's `find . ! -user redis -exec chown redis` therefore walked the app's whole directory, every other container included. Redis itself was not observed |
+| 8 | PostgreSQL 17 | run-as | **Fail** at `initdb`'s bootstrap | `shmget(key=1073488, size=56, 03600)`: `Function not implemented`. The entrypoint's switch to `postgres` and `initdb`'s root check passed under fake root; dynamic shared memory chose `posix` |
+
+**Run-as against the app.** Runs 2 and 6 gave the same results in both contexts, except
+one run-as artifact: nginx's `error.log` is the image's symlink to `/dev/stderr`, and under
+`adb shell -T` that is a socket of adbd's that the app UID cannot reopen, so opening it fails
+with EACCES. It worked in run-as when stderr was a file, and in the app, where it is a PTY.
+Run-as results are taken as representative for the rest, with two exceptions to confirm in
+the app: Node's JIT (the app filter and SELinux domain differ), and any step whose stderr
+is inherited.
+
+**Processes.** While nginx served there were three: proot, master, worker. In the app the
+master's parent was PID 1, not proot, because the shell that started it in the background
+had exited. In run-as its parent was that shell. End still found it.
+
+**Recovery probe (app):**
+
+| Probe | Before | After | App when reopened |
+|-------|--------|-------|-------------------|
+| 1. End all (notification) | proot, nginx master (parent PID 1), worker | none after 4 s | container list, no session |
+| 2. Swipe from recents | same | all three still running after 25 s; app process (same PID) and notification stay | list with the running session's "Keep CPU awake" bar |
+| 3. Task Manager stop | — | not offered by this device's quick panel (Android 17); skipped | — |
+| 4. `am force-stop` (nginx still running from probe 2) | same | none after 4 s; no app process | container list, no session |
+
+No orphan survived either stop. After force stop the app shows no trace of the killed
+session: no exit outcome is recorded, which is the gap §9.5 describes.
+
+### What A0 settles for M0
+
+- §13's M0 gate: the distribution control (Ubuntu), a direct short command (BusyBox) and a
+  candidate service (nginx) have named outcomes, all passing; each failure has a first named
+  cause.
+- **Binds (§10.2):** the Redis run is a concrete case for `minimal-binds`. Under the
+  default login an image's own paths under `/data` are filled by host binds, and an ordinary
+  entrypoint walks the app's private directory and other containers. Fake root kept the
+  `chown` calls from changing ownership, but the walk and its reach are real.
+- **IPC (§12 A):** PostgreSQL needs SysV shared memory. Our proot has `--sysvipc`
+  emulation, but pr-cli does not pass it.
+- **Identity:** PostgreSQL's entrypoint passed its switch to `postgres` and `initdb`'s root
+  check under fake root. Redis's switch was not reached. A1 keeps fake root only (decision 3
+  stands) unless follow-up 2 shows Redis failing there.
+- **Image env:** exporting `Env` by hand was enough everywhere; nothing depended on a value
+  login sets.
+
+### Follow-up runs before A1
+
+1. Run 6's port-80 attempt with stderr sent to a file, in the app, to see the actual bind
+   result.
+2. Run 7 with `pr-cli login --isolated`, to confirm the `/data` binds are the whole cause
+   and to see Redis itself.
+3. Run 8 with proot's `--sysvipc`. That needs pr-cli to pass the flag, so it belongs in A1's
+   harness, or in a one-off debug build of pr-cli on this branch.
+4. Run 5's JIT comparison in the app context.
