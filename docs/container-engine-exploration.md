@@ -40,7 +40,7 @@ below, its row in §13 and the review items it settles in §15. Whether and how 
 |------|--------|----------|
 | Report | Done, 2026-11-30 | This document, `118697f` |
 | Trunk | Done, 2026-12-12 | `main` merged at `4ee2873`; CI runs on pull requests into `explore/**` |
-| M0 — feasibility and decisions | A0 agreed 2026-12-12, awaiting device runs | `docs/plans/container-engine-m0.md`: the eight §12 A pins verified against Docker Hub on 2026-12-12 with their configs; A0 runs and the recovery probe written out; A1 decisions listed with recommendations |
+| M0 — feasibility and decisions | A0 run 2026-12-12 (request 005); four follow-up runs open | `docs/plans/container-engine-m0.md` § Results: Ubuntu, BusyBox, Alpine, Python, Node and nginx pass; Redis fails because login's default binds fill the guest's `/data`; PostgreSQL fails at `shmget` (ENOSYS, pr-cli does not pass `--sysvipc`); End and force stop leave no survivors |
 | M1 — capture config at install | Partly done on `main` | Install inspection and image provenance, `fee584f` and `4ee2873`; see below |
 | M2–M7 | Not started | §13 |
 
