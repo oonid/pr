@@ -235,7 +235,8 @@ Notes:
 ## Decisions before A1
 
 These are needed before the throwaway direct-launch harness is written (§12 A1). Each has a
-recommendation; A0 results can change it.
+recommendation. **Agreed 2026-12-12** as recommended below, including the revisions after
+request 006.
 
 1. **Where the harness lives.** Options: a debug-only entry in the app, an instrumented test
    in `:proot-engine`, or a hidden pr-cli subcommand on the exploration branch. It must run
