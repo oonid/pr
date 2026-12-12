@@ -3,6 +3,7 @@ package id.or.oo.pr.session
 import id.or.oo.pr.engine.ProotHost
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Test
 import java.io.File
 
@@ -63,6 +64,21 @@ class PrCliCommandTest {
         PrCliCommand(host, runner).run(listOf("install", "alpine")) { seen += it }
 
         assertEquals(listOf("Installed", "Done"), seen)
+    }
+
+    @Test
+    fun theLogSummaryNamesTheSubcommandAndCountsTheRest() {
+        assertEquals("pr-cli login: 4 arguments", prCliSummary(listOf("login", "hermes", "--", "sh", "-c")))
+        assertEquals("pr-cli install: 1 argument", prCliSummary(listOf("install", "alpine")))
+        assertEquals("pr-cli: 0 arguments", prCliSummary(emptyList()))
+    }
+
+    @Test
+    fun theLogSummaryNeverHoldsTheCommandText() {
+        val marker = "PR-SECRET-MARKER"
+        val args = listOf("login", "hermes", "--user", "root", "--custom-bind", "/x/$marker:/y", "--", "sh", "-c", "echo $marker")
+
+        assertFalse(prCliSummary(args).contains(marker))
     }
 
     @Test

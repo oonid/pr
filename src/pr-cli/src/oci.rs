@@ -344,7 +344,7 @@ pub(crate) async fn fetch_bearer_token(
     let response = request
         .send()
         .await
-        .map_err(|e| format!("fetch OCI auth token: {}", e))?;
+        .map_err(|e| format!("fetch OCI auth token: {}", request_error(&e)))?;
     if !response.status().is_success() {
         return Err(format!(
             "fetch OCI auth token failed with HTTP {}",
@@ -354,7 +354,7 @@ pub(crate) async fn fetch_bearer_token(
     let body: BearerTokenResponse = response
         .json()
         .await
-        .map_err(|e| format!("decode OCI auth token response: {}", e))?;
+        .map_err(|e| format!("decode OCI auth token response: {}", request_error(&e)))?;
     body.token
         .or(body.access_token)
         .ok_or_else(|| "OCI auth token response missing token field".to_string())
@@ -362,14 +362,41 @@ pub(crate) async fn fetch_bearer_token(
 
 pub(crate) fn parse_bearer_challenge(header: &str) -> Option<BearerChallenge> {
     let header = header.trim();
-    let rest = header.strip_prefix("Bearer ")?;
+    let (scheme, rest) = header.split_once(char::is_whitespace)?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
     let mut realm = None;
     let mut service = None;
     let mut scope = None;
 
-    for part in rest.split(',') {
-        let (key, value) = part.trim().split_once('=')?;
-        let value = value.trim().trim_matches('"').to_string();
+    let mut chars = rest.chars().peekable();
+    loop {
+        while chars.next_if(|c| c.is_whitespace() || *c == ',').is_some() {}
+        if chars.peek().is_none() {
+            break;
+        }
+        let mut key = String::new();
+        while let Some(c) = chars.next_if(|c| *c != '=') {
+            key.push(c);
+        }
+        chars.next()?;
+        let mut value = String::new();
+        while chars.next_if(|c| c.is_whitespace()).is_some() {}
+        if chars.next_if_eq(&'"').is_some() {
+            loop {
+                match chars.next()? {
+                    '"' => break,
+                    '\\' => value.push(chars.next()?),
+                    c => value.push(c),
+                }
+            }
+        } else {
+            while let Some(c) = chars.next_if(|c| *c != ',') {
+                value.push(c);
+            }
+            value = value.trim().to_string();
+        }
         match key.trim() {
             "realm" => realm = Some(value),
             "service" => service = Some(value),
@@ -391,9 +418,28 @@ pub(crate) enum Failure {
     Unauthorized(String),
 }
 
+pub(crate) fn redact_url(url: &str) -> String {
+    let Ok(mut parsed) = reqwest::Url::parse(url) else {
+        return url.split(['?', '#']).next().unwrap_or_default().to_string();
+    };
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    parsed.to_string()
+}
+
+pub(crate) fn request_error(error: &reqwest::Error) -> String {
+    let message = error.to_string();
+    match error.url() {
+        Some(url) => message.replace(url.as_str(), &redact_url(url.as_str())),
+        None => message,
+    }
+}
+
 pub(crate) fn status_failure(url: &str, response: &reqwest::Response) -> Failure {
     let status = response.status();
-    let message = format!("request {} failed with HTTP {}", url, status);
+    let message = format!("request {} failed with HTTP {}", redact_url(url), status);
     if status == reqwest::StatusCode::UNAUTHORIZED {
         match response
             .headers()
@@ -422,6 +468,32 @@ pub(crate) fn http_client(
         .map_err(|e| format!("create HTTP client: {}", e))
 }
 
+pub(crate) async fn with_retry<T, F, Fut>(retry: Retry, mut attempt_once: F) -> Result<T, Failure>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, Failure>>,
+{
+    let mut delay = retry.first_delay;
+    let mut attempt = 1;
+    loop {
+        match attempt_once().await {
+            Err(Failure::Retry(e)) if attempt < retry.attempts => {
+                crate::shared::msg_status(&format!(
+                    "{}; retry {}/{} in {}s",
+                    e,
+                    attempt,
+                    retry.attempts - 1,
+                    delay.as_secs()
+                ));
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(std::time::Duration::from_secs(60));
+                attempt += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
 pub async fn download_layer(
     url: &str,
     destination: &Path,
@@ -436,13 +508,14 @@ pub async fn download_layer(
     }
     let client = http_client("pr-cli-oci/0.1", retry.stall)?;
     let partial = partial_blob_path(destination);
-    let mut delay = retry.first_delay;
-    let mut attempt = 1;
     let mut refreshed = false;
 
     let result = loop {
-        match download_to_partial(&client, url, &partial, &expected_sha256, token.as_deref()).await
-        {
+        let attempt = with_retry(retry, || {
+            download_to_partial(&client, url, &partial, &expected_sha256, token.as_deref())
+        })
+        .await;
+        match attempt {
             Ok(()) => {
                 break fs::rename(&partial, destination).map_err(|e| {
                     format!(
@@ -458,7 +531,8 @@ pub async fn download_layer(
                 let Some(challenge) = parse_bearer_challenge(&header) else {
                     break Err(format!(
                         "download blob {}: unsupported challenge {}",
-                        url, header
+                        redact_url(url),
+                        header
                     ));
                 };
                 match fetch_bearer_token(&client, &challenge).await {
@@ -467,22 +541,12 @@ pub async fn download_layer(
                 }
             }
             Err(Failure::Unauthorized(_)) => {
-                break Err(format!("download blob {} failed with HTTP 401", url));
-            }
-            Err(Failure::Fatal(e)) => break Err(e),
-            Err(Failure::Retry(e)) if attempt < retry.attempts => {
-                crate::shared::msg_status(&format!(
-                    "{}; retry {}/{} in {}s",
-                    e,
-                    attempt,
-                    retry.attempts - 1,
-                    delay.as_secs()
+                break Err(format!(
+                    "download blob {} failed with HTTP 401",
+                    redact_url(url)
                 ));
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(std::time::Duration::from_secs(60));
-                attempt += 1;
             }
-            Err(Failure::Retry(e)) => break Err(e),
+            Err(Failure::Fatal(e)) | Err(Failure::Retry(e)) => break Err(e),
         }
     };
     if result.is_err() {
@@ -534,6 +598,7 @@ async fn download_to_partial(
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
 
+    let shown = redact_url(url);
     let mut request = client.get(url);
     if let Some(token) = bearer_token {
         request = request.header(reqwest::header::AUTHORIZATION, format!("Bearer {}", token));
@@ -541,7 +606,7 @@ async fn download_to_partial(
     let response = request
         .send()
         .await
-        .map_err(|e| Failure::Retry(format!("download blob {}: {}", url, e)))?;
+        .map_err(|e| Failure::Retry(format!("download blob {}: {}", shown, request_error(&e))))?;
     if !response.status().is_success() {
         return Err(status_failure(url, &response));
     }
@@ -555,7 +620,9 @@ async fn download_to_partial(
     let mut hasher = sha2::Sha256::new();
     let mut stream = response.bytes_stream();
     while let Some(next) = stream.next().await {
-        let chunk = next.map_err(|e| Failure::Retry(format!("read blob stream {}: {}", url, e)))?;
+        let chunk = next.map_err(|e| {
+            Failure::Retry(format!("read blob stream {}: {}", shown, request_error(&e)))
+        })?;
         hasher.update(&chunk);
         file.write_all(&chunk)
             .await
@@ -567,7 +634,7 @@ async fn download_to_partial(
     if actual_sha256 != expected_sha256 {
         return Err(Failure::Retry(format!(
             "digest mismatch for {}: expected sha256:{}, got sha256:{}",
-            url, expected_sha256, actual_sha256
+            shown, expected_sha256, actual_sha256
         )));
     }
     Ok(())
@@ -947,10 +1014,13 @@ pub(crate) fn resolve_in_root(
                 if links > 40 {
                     return Err(format!("too many symlinks in {}", relative.display()));
                 }
-                let target = fs::read_link(&host)
+                let mut target = fs::read_link(&host)
                     .map_err(|e| format!("read symlink {}: {}", host.display(), e))?;
                 if target.is_absolute() {
                     resolved = PathBuf::new();
+                    if let Some(inside) = path_under_root(rootfs, &target) {
+                        target = inside;
+                    }
                 }
                 push_components(&mut pending, &target);
             }
@@ -960,6 +1030,12 @@ pub(crate) fn resolve_in_root(
         }
     }
     Ok(rootfs.join(resolved))
+}
+
+fn path_under_root(rootfs: &Path, target: &Path) -> Option<PathBuf> {
+    std::iter::once(rootfs.to_path_buf())
+        .chain(crate::shared::path_alias(rootfs))
+        .find_map(|root| target.strip_prefix(root).ok().map(Path::to_path_buf))
 }
 
 fn push_components(pending: &mut Vec<std::ffi::OsString>, path: &Path) {
@@ -1916,6 +1992,187 @@ mod tests {
     }
 
     #[test]
+    fn a_hard_linked_guest_file_is_read_through_its_store() {
+        let tmp = unique_tmp_dir("oci-l2s-read");
+        let rootfs = tmp.join("rootfs");
+        fs::create_dir_all(rootfs.join("etc")).expect("mkdir etc");
+        let passwd = "root:x:0:0:root:/root:/bin/sh\n";
+        fs::write(rootfs.join("etc/passwd"), passwd).expect("write passwd");
+
+        let linked = link_inside_root(
+            &rootfs,
+            Path::new("etc/passwd-"),
+            Path::new("etc/passwd"),
+            true,
+        )
+        .expect("link");
+
+        assert!(linked);
+        assert!(fs::symlink_metadata(rootfs.join("etc/passwd"))
+            .expect("stat passwd")
+            .file_type()
+            .is_symlink());
+        for name in ["etc/passwd", "etc/passwd-"] {
+            assert_eq!(
+                crate::shared::read_rootfs_file(&rootfs, name).expect("read"),
+                Some(passwd.to_string()),
+                "{}",
+                name
+            );
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_link_into_another_container_stays_a_guest_path() {
+        let tmp = unique_tmp_dir("oci-link-other-root");
+        let rootfs = tmp.join("box/rootfs");
+        fs::create_dir_all(rootfs.join("etc")).expect("mkdir etc");
+        for (name, target) in [
+            ("other", tmp.join("other/rootfs/etc/data")),
+            ("sibling", tmp.join("box/rootfs2/etc/data")),
+        ] {
+            fs::create_dir_all(target.parent().unwrap()).expect("mkdir target");
+            fs::write(&target, b"host").expect("write target");
+            symlink(&target, rootfs.join("etc").join(name)).expect("symlink");
+
+            assert_eq!(
+                resolve_in_root(&rootfs, &Path::new("etc").join(name), true).expect("resolve"),
+                rootfs.join(target.strip_prefix("/").unwrap())
+            );
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_in_root_follows_forty_links_and_refuses_a_loop() {
+        let tmp = unique_tmp_dir("oci-resolve-link-limit");
+        let rootfs = tmp.join("rootfs");
+        fs::create_dir_all(&rootfs).expect("mkdir rootfs");
+        fs::write(rootfs.join("l40"), b"end").expect("write end");
+        for n in (0..40).rev() {
+            symlink(format!("l{}", n + 1), rootfs.join(format!("l{}", n))).expect("symlink");
+        }
+        symlink("loop-b", rootfs.join("loop-a")).expect("symlink loop-a");
+        symlink("loop-a", rootfs.join("loop-b")).expect("symlink loop-b");
+
+        assert_eq!(
+            resolve_in_root(&rootfs, Path::new("l0"), true),
+            Ok(rootfs.join("l40"))
+        );
+        assert_eq!(
+            resolve_in_root(&rootfs, Path::new("loop-a"), true),
+            Err("too many symlinks in loop-a".to_string())
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_in_root_reports_a_path_through_a_file() {
+        let tmp = unique_tmp_dir("oci-resolve-through-file");
+        let rootfs = tmp.join("rootfs");
+        fs::create_dir_all(&rootfs).expect("mkdir rootfs");
+        fs::write(rootfs.join("file"), b"data").expect("write file");
+
+        let err = resolve_in_root(&rootfs, Path::new("file/x"), true).expect_err("not a dir");
+        assert!(err.starts_with("stat "), "{}", err);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_url_is_shown_without_its_query_fragment_or_userinfo() {
+        for (url, shown) in [
+            (
+                "https://user:secret@cdn.example/a/rootfs.tar.xz?token=secret#secret",
+                "https://cdn.example/a/rootfs.tar.xz",
+            ),
+            (
+                "https://secret@cdn.example/a/rootfs.tar.xz",
+                "https://cdn.example/a/rootfs.tar.xz",
+            ),
+            (
+                "https://cdn.example/a/rootfs.tar.xz",
+                "https://cdn.example/a/rootfs.tar.xz",
+            ),
+            ("not a url?token=secret", "not a url"),
+            ("not a url#secret", "not a url"),
+        ] {
+            assert_eq!(redact_url(url), shown, "{}", url);
+        }
+    }
+
+    #[test]
+    fn a_failed_blob_download_never_shows_the_redirect_secret() {
+        use crate::test_http::*;
+        let secret = format!("{}/blob?token=secret#secret", closed_base());
+        let server = serve(vec![redirect(&secret)]);
+        let tmp = unique_tmp_dir("oci-blob-redirect-secret");
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+
+        let err = rt
+            .block_on(download_blob_with_bearer(
+                &format!("{}/v2/test/blobs/sha256:blob", server.base),
+                &tmp.join("blob"),
+                "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                None,
+            ))
+            .expect_err("download fails");
+
+        assert!(!err.contains("secret"), "{}", err);
+        assert!(err.contains("/blob"), "{}", err);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_failed_token_request_never_shows_the_realm_secret() {
+        let client = http_client("pr-cli-oci/0.1", std::time::Duration::from_secs(5)).unwrap();
+        let challenge = BearerChallenge {
+            realm: format!(
+                "{}/token?token=secret",
+                crate::test_http::closed_base().replacen("http://", "http://u:secret@", 1)
+            ),
+            service: Some("secret".to_string()),
+            scope: None,
+        };
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+
+        let err = rt
+            .block_on(fetch_bearer_token(&client, &challenge))
+            .expect_err("token request fails");
+
+        assert!(!err.contains("secret"), "{}", err);
+        assert!(err.contains("/token"), "{}", err);
+    }
+
+    #[test]
+    fn a_link_under_either_spelling_of_the_rootfs_maps_inside_it() {
+        let rootfs = Path::new("/data/data/id.or.oo.pr/files/c/rootfs");
+        for target in [
+            "/data/data/id.or.oo.pr/files/c/rootfs/.l2s/x",
+            "/data/user/0/id.or.oo.pr/files/c/rootfs/.l2s/x",
+        ] {
+            assert_eq!(
+                path_under_root(rootfs, Path::new(target)),
+                Some(PathBuf::from(".l2s/x")),
+                "{}",
+                target
+            );
+        }
+        for target in [
+            "/data/user/0/id.or.oo.pr/files/d/rootfs/x",
+            "/data/data/id.or.oo.pr/files/c/rootfs2/x",
+            "/etc/passwd",
+        ] {
+            assert_eq!(
+                path_under_root(rootfs, Path::new(target)),
+                None,
+                "{}",
+                target
+            );
+        }
+    }
+
+    #[test]
     fn link_inside_root_copies_when_the_store_is_not_a_directory() {
         let tmp = unique_tmp_dir("oci-l2s-not-dir");
         let rootfs = tmp.join("rootfs");
@@ -2543,6 +2800,55 @@ mod tests {
     }
 
     #[test]
+    fn a_quoted_scope_with_a_comma_is_parsed() {
+        let challenge = parse_bearer_challenge(
+            r#"Bearer realm="https://auth.example/token",service="reg",scope="repository:a/b:pull,push""#,
+        )
+        .expect("challenge");
+
+        assert_eq!(challenge.realm, "https://auth.example/token");
+        assert_eq!(challenge.service.as_deref(), Some("reg"));
+        assert_eq!(challenge.scope.as_deref(), Some("repository:a/b:pull,push"));
+    }
+
+    #[test]
+    fn an_escaped_quote_inside_a_parameter_is_kept() {
+        let challenge = parse_bearer_challenge(r#"Bearer realm="https://a/t", service="r\"eg""#)
+            .expect("challenge");
+
+        assert_eq!(challenge.service.as_deref(), Some(r#"r"eg"#));
+    }
+
+    #[test]
+    fn the_bearer_scheme_is_case_insensitive() {
+        for header in [
+            r#"bearer realm="https://a/t""#,
+            r#"BEARER   realm="https://a/t""#,
+        ] {
+            let challenge = parse_bearer_challenge(header).expect(header);
+            assert_eq!(challenge.realm, "https://a/t");
+        }
+    }
+
+    #[test]
+    fn a_challenge_for_another_scheme_is_refused() {
+        assert!(parse_bearer_challenge(r#"Basic realm="https://a/t""#).is_none());
+        assert!(parse_bearer_challenge(r#"Bearerx realm="https://a/t""#).is_none());
+    }
+
+    #[test]
+    fn unquoted_parameters_and_unknown_keys_are_accepted() {
+        let challenge = parse_bearer_challenge(
+            r#"Bearer error=invalid_token, realm="https://a/t", service=reg"#,
+        )
+        .expect("challenge");
+
+        assert_eq!(challenge.realm, "https://a/t");
+        assert_eq!(challenge.service.as_deref(), Some("reg"));
+        assert_eq!(challenge.scope, None);
+    }
+
+    #[test]
     fn a_layer_download_retries_a_server_error() {
         use crate::test_http::*;
         let body = test_body();
@@ -2645,6 +2951,84 @@ mod tests {
                 Some("Bearer fresh".to_string())
             ]
         );
+    }
+
+    #[test]
+    fn a_failed_layer_download_never_shows_the_url_secret() {
+        use crate::test_http::*;
+        let body = test_body();
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let tmp = unique_tmp_dir("oci-layer-secret");
+        let cases = vec![
+            (ok(&body), sha256_digest(b"other")),
+            (
+                Step::Truncated {
+                    body: body.clone(),
+                    sent: body.len() / 2,
+                },
+                sha256_digest(&body),
+            ),
+        ];
+        for (step, digest) in cases {
+            let server = serve(vec![step]);
+            let url = format!("{}/blob?token=secret", server.base);
+            let err = rt
+                .block_on(download_layer(
+                    &url,
+                    &tmp.join("b"),
+                    &digest,
+                    &mut None,
+                    quick(1),
+                ))
+                .expect_err("fails");
+            assert!(!err.contains("secret"), "{}", err);
+            assert!(err.contains("/blob"), "{}", err);
+        }
+        let url = format!("{}/blob?token=secret", closed_base());
+        let err = rt
+            .block_on(download_layer(
+                &url,
+                &tmp.join("b"),
+                &sha256_digest(&body),
+                &mut None,
+                quick(1),
+            ))
+            .expect_err("refused");
+        assert!(!err.contains("secret"), "{}", err);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn whitespace_around_equals_in_a_challenge_is_allowed() {
+        let challenge = parse_bearer_challenge(r#"Bearer realm = "https://a/t" , service =reg"#)
+            .expect("challenge");
+
+        assert_eq!(challenge.realm, "https://a/t");
+        assert_eq!(challenge.service.as_deref(), Some("reg"));
+    }
+
+    #[test]
+    fn a_layer_download_refreshes_its_token_only_once() {
+        use crate::test_http::*;
+        let body = test_body();
+        let auth = serve(vec![
+            ok(br#"{"token":"fresh"}"#),
+            ok(br#"{"token":"again"}"#),
+        ]);
+        let challenge = format!("Bearer realm=\"{}/token\"", auth.base);
+        let denied = || Step::Reply {
+            status: "401 Unauthorized",
+            headers: vec![("WWW-Authenticate".to_string(), challenge.clone())],
+            body: Vec::new(),
+        };
+        let registry = serve(vec![denied(), denied(), ok(&body)]);
+
+        let (result, _) = fetch_layer(&registry.base, &body, &mut None, quick(3));
+
+        let err = result.expect_err("a second 401 is final");
+        assert!(err.contains("HTTP 401"), "{}", err);
+        assert_eq!(registry.requests().len(), 2);
+        assert_eq!(auth.requests().len(), 1);
     }
 
     #[test]

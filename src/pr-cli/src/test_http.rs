@@ -18,6 +18,9 @@ pub enum Step {
         body: Vec<u8>,
         sent: usize,
     },
+    Chunked {
+        body: Vec<u8>,
+    },
     Trickle {
         body: Vec<u8>,
         chunks: usize,
@@ -39,6 +42,19 @@ pub fn status(status: &'static str) -> Step {
         headers: Vec::new(),
         body: Vec::new(),
     }
+}
+
+pub fn redirect(location: &str) -> Step {
+    Step::Reply {
+        status: "302 Found",
+        headers: vec![("Location".to_string(), location.to_string())],
+        body: Vec::new(),
+    }
+}
+
+pub fn closed_base() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    format!("http://{}", listener.local_addr().expect("local addr"))
 }
 
 #[derive(Debug, Clone)]
@@ -134,6 +150,18 @@ fn respond(stream: &mut std::net::TcpStream, step: Step) -> std::io::Result<()> 
         Step::Truncated { body, sent } => {
             head(stream, "200 OK", &[], body.len())?;
             stream.write_all(&body[..sent])
+        }
+        Step::Chunked { body } => {
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            )?;
+            for chunk in body.chunks(16 * 1024) {
+                write!(stream, "{:x}\r\n", chunk.len())?;
+                stream.write_all(chunk)?;
+                write!(stream, "\r\n")?;
+            }
+            write!(stream, "0\r\n\r\n")
         }
         Step::Trickle { body, chunks, gap } => {
             head(stream, "200 OK", &[], body.len())?;

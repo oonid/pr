@@ -24,6 +24,10 @@ extern "C" {
 #[cfg(not(target_os = "android"))]
 fn android_log(_msg: &str) {}
 
+fn login_log_line(container: &str, args: &[String]) -> String {
+    format!("login {}: proot with {} arguments", container, args.len())
+}
+
 struct PasswdEntry {
     home: String,
 }
@@ -272,7 +276,7 @@ pub fn command_login(
     full_args.extend(args);
     full_args.extend(cmd_args);
 
-    android_log(&format!("exec: proot {} (cwd=/)", full_args.join(" ")));
+    android_log(&login_log_line(distro_name, &full_args));
 
     let mut child_env: Vec<(String, String)> = Vec::new();
     for line in &login_env {
@@ -329,6 +333,19 @@ mod tests {
 
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_login_log_line_has_no_command_text() {
+        let args = [
+            strings(&["-r", "/rootfs", "-w", "/"]),
+            guest_command(&strings(&["echo PR-SECRET-MARKER"])),
+        ]
+        .concat();
+        assert_eq!(
+            login_log_line("box", &args),
+            "login box: proot with 8 arguments"
+        );
     }
 
     #[test]

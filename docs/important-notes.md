@@ -311,6 +311,49 @@ Known limits:
   intermediate) or a count one too high (the data is kept, never lost).
 - Stores whose counts are already wrong from older builds are not repaired.
 
+### Backup, restore, rename and copy
+
+Hard-linked files are link2symlink chains whose symlinks hold the absolute host path of the
+container's `.l2s` store, so every command that moves or reads a container has to deal with them:
+
+- **rename** rewrites every symlink whose target is in the old rootfs, chain link or not, under
+  both app-data spellings (`/data/data/<pkg>` and `/data/user/0/<pkg>`), replacing the link
+  atomically and never following a symlink. An old name that is not a valid container name is
+  reported as not installed.
+- **restore** finds the old rootfs paths the archive's links were made under from the l2s chains
+  themselves, and rewrites only the links whose targets are under those paths, so a backup
+  restored into another prefix keeps its hard links working. Links into other containers or the
+  host are left as they are.
+- **backup** takes a shared `flock` on the container directory and never the install marker, so a
+  killed backup leaves nothing behind and two backups can run together. While one runs, `install`
+  over an existing container, `rename`, `remove` and `restore` refuse ("a backup of '<name>' is
+  running"). The backup fails, naming the file, when a file grows or shrinks while it is read, and
+  removes its partial output; files that vanish are skipped. It refuses an output path inside the
+  container, under either path spelling. Sparse files keep their GNU sparse entries.
+- **Backups are consistent only for an idle container.** The lock is advisory (a running guest
+  does not take it) and a same-size rewrite in place is not detected, so stop the sessions first.
+- **copy** resolves a container path inside the rootfs: an absolute guest link such as
+  `/bin/sh -> /bin/busybox` copies the guest's file, and nothing resolves outside the container.
+  A link is followed inside the rootfs, and a dangling one is refused. The copy keeps the name the
+  user gave, not the link target's name, and errors name the container path. A directory copy
+  refuses a symlink below the destination instead of entering it.
+- **Hard-linked guest files** are read through their store: a link target under the container's own
+  rootfs, in either spelling, resolves to its place inside the container. Targets under another
+  container or the host are taken as guest paths. Before this, `install` read a hard-linked
+  `/etc/passwd` as empty. A rewritten guest file without a given mode keeps the mode of the file
+  it replaces.
+- **The container lock** opens a container directory that has no owner read bit (mode 0000) by
+  adding `0o500` to its mode and retrying once. Every command that takes the lock does this:
+  `remove`, `restore`, `rename`, `install` over an existing container and `backup`. The mode stays
+  changed. That matters only where the container stays: after a `rename` or a `backup` the live
+  container keeps the added bits. A backup also adds owner read to every file and directory inside
+  the rootfs before it archives them.
+- **A container path that is a symbolic link** is refused by `remove`, `rename`, `install` and
+  `backup` ("'<name>' is a symbolic link; refusing"), since the lock would not hold on the link
+  and the command would work inside its target. pr-cli never creates such a path; delete the link
+  by hand. `restore` still replaces such a link, moving only the link aside and never touching
+  its target.
+
 ### Container DNS follows the active network
 
 pr-cli used to write `8.8.8.8` / `8.8.4.4` (install) or `8.8.8.8` / `1.1.1.1` (login) into
@@ -373,6 +416,14 @@ tests and a device run.
 - with two or more, as a program and its arguments: each is single-quoted (a `'` becomes
   `'\''`) and the words are joined, so `-- touch "a b"` makes one file and `$HOME;x` stays
   literal. `-- /bin/sh -c "apk update && apk add rust"` now works too.
+
+The log line of a login (logcat tag `PR`) holds only the container name and the number of
+arguments, never the command, since a secret passed in a command would reach `adb logcat` and bug
+reports. The app libraries follow the same rule: `ProotLauncher` and `PrCliCommand` log only the
+pr-cli subcommand and the number of arguments after it (`pr-cli login: 7 arguments`), and no
+pr-cli output line reaches logcat, so the commands of hr and rs and what their guests print stay
+out of it too. Error and status lines print a URL without its query, fragment and user info, so a token
+in a download URL never reaches the output.
 
 Until 2026-11 the arguments were joined with spaces into one `-c` string, which split
 arguments with spaces and let `$`, `;` and quotes inside them act as shell syntax.

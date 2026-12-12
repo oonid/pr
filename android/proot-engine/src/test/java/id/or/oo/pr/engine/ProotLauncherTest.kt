@@ -39,6 +39,32 @@ class ProotLauncherTest {
     }
 
     @Test
+    fun aCommandSummaryNamesTheSubcommandAndCountsTheRest() {
+        assertEquals(
+            "pr-cli login: 7 arguments",
+            commandSummary(listOf("/p/bin/pr-cli", "login", "hermes", "--user", "root", "--custom-bind", "/a:/b", "--", "sh -c x")),
+        )
+        assertEquals("pr-cli list: 0 arguments", commandSummary(listOf("/p/bin/pr-cli", "list")))
+        assertEquals("pr-cli remove: 1 argument", commandSummary(listOf("/p/bin/pr-cli", "remove", "alpine")))
+        assertEquals("pr-cli: 0 arguments", commandSummary(listOf("/p/bin/pr-cli")))
+        assertEquals("sh: 2 arguments", commandSummary(listOf("/system/bin/sh", "-c", "echo hi")))
+        assertEquals("no command", commandSummary(emptyList()))
+    }
+
+    @Test
+    fun aCommandSummaryNeverHoldsTheCommandText() {
+        val marker = "PR-SECRET-MARKER"
+        val commands = listOf(
+            listOf("/p/bin/pr-cli", "login", "alpine", "--", "sh", "-c", "export TOKEN=$marker"),
+            listOf("/p/bin/pr-cli", "login", "alpine", "--custom-bind", "/x/$marker:/y", "--", "true"),
+            listOf("/p/bin/pr-cli", "install", "https://h/x.tar?token=$marker"),
+            listOf("/system/bin/sh", "-c", marker),
+            listOf("/system/bin/sh", marker),
+        )
+        commands.forEach { assertFalse(commandSummary(it), commandSummary(it).contains(marker)) }
+    }
+
+    @Test
     fun testBuildEnvVars() {
         val launcher = ProotLauncher(fakeHost)
         

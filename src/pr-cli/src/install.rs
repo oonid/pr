@@ -11,11 +11,11 @@ use sha2::{Digest, Sha256};
 
 use crate::color::*;
 use crate::commands_extra::force_remove_dir_all;
-use crate::install_marker::{pending_install, InstallMarker, PendingInstall};
-use crate::install_model::{write_oci_install_metadata, OciInstallMetadata};
+use crate::install_marker::{pending_install, ContainerLock, InstallMarker, PendingInstall};
+use crate::install_model::{write_oci_install_metadata, OciInstallMetadata, OciInstallProvenance};
 use crate::oci::{
     apply_layer_blob, blob_matches_digest, blob_path, blob_url, fetch_bearer_token, in_store,
-    link_inside_root, parse_bearer_challenge, resolve_in_root, sanitize_layer_path,
+    link_inside_root, parse_bearer_challenge, request_error, resolve_in_root, sanitize_layer_path,
     select_manifest_descriptor, OciDescriptor, OciManifest, OciPlatform,
     DOCKER_MANIFEST_LIST_MEDIA_TYPE, DOCKER_MANIFEST_MEDIA_TYPE, OCI_IMAGE_INDEX_MEDIA_TYPE,
     OCI_IMAGE_MANIFEST_MEDIA_TYPE,
@@ -123,13 +123,30 @@ struct ImageConfig {
     variant: Option<String>,
 }
 
+impl ImageConfig {
+    fn platform(&self) -> OciPlatform {
+        let mut platform = OciPlatform::new(self.os.clone(), self.architecture.clone());
+        platform.variant = self.variant.clone();
+        platform
+    }
+}
+
 const MAX_IMAGE_CONFIG_BYTES: usize = 1024 * 1024;
+const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+
+struct FetchedOciManifest {
+    manifest: RegistryManifestResponse,
+    content_type: Option<String>,
+    digest: String,
+    bearer_token: Option<String>,
+}
 
 #[derive(Debug)]
 struct ResolvedOciManifest {
     manifest: OciManifest,
     config: ImageConfig,
     bearer_token: Option<String>,
+    provenance: OciInstallProvenance,
 }
 
 fn resolve_oci_reference(input: &str) -> Result<ResolvedOciReference, String> {
@@ -348,7 +365,8 @@ async fn fetch_manifest_json(
     client: &reqwest::Client,
     url: &str,
     expected_digest: Option<&str>,
-) -> Result<(RegistryManifestResponse, Option<String>, Option<String>), String> {
+    retry: crate::oci::Retry,
+) -> Result<FetchedOciManifest, String> {
     let accept = format!(
         "{},{},{},{}",
         OCI_IMAGE_INDEX_MEDIA_TYPE,
@@ -357,67 +375,95 @@ async fn fetch_manifest_json(
         DOCKER_MANIFEST_MEDIA_TYPE
     );
     let mut bearer_token: Option<String> = None;
+    let shown = crate::oci::redact_url(url);
 
     for _ in 0..2 {
-        let mut request = client.get(url).header(reqwest::header::ACCEPT, &accept);
-        if let Some(token) = bearer_token.as_deref() {
-            request = request.header(reqwest::header::AUTHORIZATION, format!("Bearer {}", token));
-        }
-
-        let response = request
-            .send()
-            .await
-            .map_err(|e| format!("request OCI manifest {}: {}", url, e))?;
-
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED && bearer_token.is_none() {
-            let challenge_header = response
-                .headers()
-                .get(reqwest::header::WWW_AUTHENTICATE)
-                .and_then(|h| h.to_str().ok())
-                .ok_or_else(|| {
-                    "OCI registry requires auth but no challenge was provided".to_string()
-                })?;
-            let challenge = parse_bearer_challenge(challenge_header).ok_or_else(|| {
-                format!(
-                    "unsupported WWW-Authenticate challenge: {}",
-                    challenge_header
-                )
+        let attempt = crate::oci::with_retry(retry, || async {
+            let mut request = client.get(url).header(reqwest::header::ACCEPT, &accept);
+            if let Some(token) = bearer_token.as_deref() {
+                request =
+                    request.header(reqwest::header::AUTHORIZATION, format!("Bearer {}", token));
+            }
+            let response = request.send().await.map_err(|e| {
+                crate::oci::Failure::Retry(format!(
+                    "request OCI manifest {}: {}",
+                    shown,
+                    request_error(&e)
+                ))
             })?;
-            bearer_token = Some(fetch_bearer_token(client, &challenge).await?);
-            continue;
-        }
-
-        if !response.status().is_success() {
-            return Err(format!(
-                "request OCI manifest {} failed with HTTP {}",
-                url,
-                response.status()
-            ));
-        }
+            if response.status().is_success() {
+                Ok(response)
+            } else {
+                Err(crate::oci::status_failure(url, &response))
+            }
+        })
+        .await;
+        let response = match attempt {
+            Ok(response) => response,
+            Err(crate::oci::Failure::Unauthorized(header)) if bearer_token.is_none() => {
+                let challenge = parse_bearer_challenge(&header)
+                    .ok_or_else(|| format!("unsupported WWW-Authenticate challenge: {}", header))?;
+                bearer_token = Some(fetch_bearer_token(client, &challenge).await?);
+                continue;
+            }
+            Err(crate::oci::Failure::Unauthorized(_)) => {
+                return Err(format!("request {} failed with HTTP 401", shown));
+            }
+            Err(crate::oci::Failure::Retry(e)) | Err(crate::oci::Failure::Fatal(e)) => {
+                return Err(e);
+            }
+        };
 
         let content_type = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|h| h.to_str().ok())
             .map(|v| v.to_string());
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|e| format!("read OCI manifest {}: {}", url, e))?;
-        if let Some(digest) = expected_digest {
-            if !crate::oci::bytes_match_digest(&bytes, digest)? {
+        let too_large = || {
+            format!(
+                "OCI manifest {} is larger than {} bytes",
+                shown, MAX_MANIFEST_BYTES
+            )
+        };
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_MANIFEST_BYTES as u64)
+        {
+            return Err(too_large());
+        }
+        let mut bytes = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+            let chunk =
+                chunk.map_err(|e| format!("read OCI manifest {}: {}", shown, request_error(&e)))?;
+            if bytes.len() + chunk.len() > MAX_MANIFEST_BYTES {
+                return Err(too_large());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        if let Some(expected) = expected_digest {
+            if digest != crate::oci::normalize_expected_sha256(expected)? {
                 return Err(format!(
                     "OCI manifest {} does not match digest {}",
-                    url, digest
+                    shown, expected
                 ));
             }
         }
-        let body = serde_json::from_slice::<RegistryManifestResponse>(&bytes)
-            .map_err(|e| format!("decode OCI manifest {}: {}", url, e))?;
-        return Ok((body, content_type, bearer_token.clone()));
+        let manifest = serde_json::from_slice::<RegistryManifestResponse>(&bytes)
+            .map_err(|e| format!("decode OCI manifest {}: {}", shown, e))?;
+        return Ok(FetchedOciManifest {
+            manifest,
+            content_type,
+            digest: format!("sha256:{}", digest),
+            bearer_token,
+        });
     }
 
-    Err(format!("failed to authorize OCI manifest request {}", url))
+    Err(format!(
+        "failed to authorize OCI manifest request {}",
+        shown
+    ))
 }
 
 async fn fetch_image_config(
@@ -426,10 +472,11 @@ async fn fetch_image_config(
     digest: &str,
     token: &mut Option<String>,
 ) -> Result<ImageConfig, String> {
+    let shown = crate::oci::redact_url(url);
     let too_large = || {
         format!(
             "OCI image config {} is larger than {} bytes",
-            url, MAX_IMAGE_CONFIG_BYTES
+            shown, MAX_IMAGE_CONFIG_BYTES
         )
     };
     let mut refreshed = false;
@@ -441,7 +488,7 @@ async fn fetch_image_config(
         let mut response = request
             .send()
             .await
-            .map_err(|e| format!("request OCI image config {}: {}", url, e))?;
+            .map_err(|e| format!("request OCI image config {}: {}", shown, request_error(&e)))?;
 
         if !response.status().is_success() {
             match crate::oci::status_failure(url, &response) {
@@ -454,7 +501,10 @@ async fn fetch_image_config(
                     continue;
                 }
                 crate::oci::Failure::Unauthorized(_) => {
-                    return Err(format!("request {} failed with HTTP 401", url));
+                    return Err(format!(
+                        "request {} failed with HTTP 401",
+                        crate::oci::redact_url(url)
+                    ));
                 }
                 crate::oci::Failure::Retry(e) | crate::oci::Failure::Fatal(e) => return Err(e),
             }
@@ -464,7 +514,7 @@ async fn fetch_image_config(
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|e| format!("read OCI image config {}: {}", url, e))?
+            .map_err(|e| format!("read OCI image config {}: {}", shown, request_error(&e)))?
         {
             if bytes.len() + chunk.len() > MAX_IMAGE_CONFIG_BYTES {
                 return Err(too_large());
@@ -474,11 +524,11 @@ async fn fetch_image_config(
         if !crate::oci::bytes_match_digest(&bytes, digest)? {
             return Err(format!(
                 "OCI image config {} does not match digest {}",
-                url, digest
+                shown, digest
             ));
         }
         return serde_json::from_slice(&bytes)
-            .map_err(|e| format!("decode OCI image config {}: {}", url, e));
+            .map_err(|e| format!("decode OCI image config {}: {}", shown, e));
     }
 }
 
@@ -497,9 +547,7 @@ fn image_architecture(
     if config.architecture.trim().is_empty() {
         return Ok(None);
     }
-    let mut platform = OciPlatform::new(config.os.clone(), config.architecture.clone());
-    platform.variant = config.variant.clone();
-    if platform.runs_on(device_arch) {
+    if config.platform().runs_on(device_arch) {
         return Ok(Some(config.architecture.clone()));
     }
     let needed = match crate::oci::normalize_architecture(device_arch) {
@@ -534,21 +582,23 @@ async fn resolve_oci_manifest(
     let pinned = oci_ref
         .digest_reference
         .then_some(oci_ref.reference.as_str());
-    let (top_manifest, top_content_type, top_token) =
-        fetch_manifest_json(&client, &manifest_url, pinned).await?;
+    let top =
+        fetch_manifest_json(&client, &manifest_url, pinned, crate::oci::NETWORK_RETRY).await?;
 
-    let top_media_type = top_manifest
+    let top_media_type = top
+        .manifest
         .media_type
         .as_deref()
-        .or(top_content_type.as_deref())
+        .or(top.content_type.as_deref())
         .unwrap_or_default()
         .to_ascii_lowercase();
     let is_index = top_media_type.contains("manifest.list")
         || top_media_type.contains("image.index")
-        || !top_manifest.manifests.is_empty();
+        || !top.manifest.manifests.is_empty();
 
-    let (selected_manifest, mut selected_token) = if is_index {
-        let descriptors: Vec<OciDescriptor> = top_manifest
+    let (selected, index_digest, platform) = if is_index {
+        let descriptors: Vec<OciDescriptor> = top
+            .manifest
             .manifests
             .into_iter()
             .map(map_descriptor)
@@ -565,13 +615,25 @@ async fn resolve_oci_manifest(
             oci_ref.repository.trim_matches('/'),
             selected.digest
         );
-        let (manifest, _, token) =
-            fetch_manifest_json(&client, &selected_url, Some(&selected.digest)).await?;
-        (manifest, token.or(top_token))
+        let mut fetched = fetch_manifest_json(
+            &client,
+            &selected_url,
+            Some(&selected.digest),
+            crate::oci::NETWORK_RETRY,
+        )
+        .await?;
+        fetched.bearer_token = fetched.bearer_token.or(top.bearer_token);
+        (fetched, Some(top.digest), selected.platform.clone())
     } else {
-        (top_manifest, top_token)
+        (top, None, None)
     };
 
+    let FetchedOciManifest {
+        manifest: selected_manifest,
+        digest: manifest_digest,
+        bearer_token: mut selected_token,
+        ..
+    } = selected;
     let config = selected_manifest
         .config
         .ok_or_else(|| "OCI manifest missing config descriptor".to_string())?;
@@ -584,6 +646,27 @@ async fn resolve_oci_manifest(
     let config_url = blob_url(&oci_ref.registry_base, &oci_ref.repository, &config.digest);
     let image_config =
         fetch_image_config(&client, &config_url, &config.digest, &mut selected_token).await?;
+
+    let os = if image_config.os.is_empty() {
+        platform
+            .as_ref()
+            .filter(|platform| !platform.os.is_empty())
+            .map(|platform| platform.os.clone())
+    } else {
+        Some(image_config.os.clone())
+    };
+    let config_variant = image_config
+        .platform()
+        .normalized_architecture()
+        .and_then(|arch| arch.variant)
+        .filter(|variant| !variant.is_empty());
+    let variant = config_variant.or_else(|| {
+        platform
+            .as_ref()
+            .and_then(OciPlatform::normalized_architecture)
+            .and_then(|arch| arch.variant)
+            .filter(|variant| !variant.is_empty())
+    });
 
     Ok(ResolvedOciManifest {
         manifest: OciManifest {
@@ -599,6 +682,12 @@ async fn resolve_oci_manifest(
         },
         config: image_config,
         bearer_token: selected_token,
+        provenance: OciInstallProvenance {
+            manifest_digest,
+            index_digest,
+            os,
+            variant,
+        },
     })
 }
 
@@ -636,6 +725,15 @@ fn claim_container(
     installed: impl Fn() -> bool,
 ) -> Result<InstallMarker, String> {
     let marker = InstallMarker::claim_reporting(parent, name)?;
+    let _lock = match ContainerLock::exclusive(dir, name) {
+        Ok(lock) => lock,
+        Err(e) => {
+            if !marker.took_over() {
+                marker.finish()?;
+            }
+            return Err(e);
+        }
+    };
     if marker.took_over() {
         msg_status(&format!(
             "Removing what an interrupted install or removal of '{}' left...",
@@ -833,28 +931,76 @@ fn populate_oci_container(
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| format!("system clock error while writing OCI metadata: {}", e))?
         .as_secs();
-    let metadata = OciInstallMetadata::new(
+    let mut metadata = OciInstallMetadata::new(
         install_name.to_string(),
         reference,
         normalized_oci_reference(resolved),
         selected_architecture,
         created_at,
     );
+    metadata.provenance = Some(resolved_manifest.provenance);
     write_oci_install_metadata(Path::new(&metadata_path), &metadata)
 }
 
 fn strip_archive_path(path: &Path, strip_components: usize) -> Result<Option<PathBuf>, String> {
-    let rest: PathBuf = path.components().skip(strip_components).collect();
+    let rest: PathBuf = path
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .skip(strip_components)
+        .collect();
     let clean = sanitize_layer_path(&rest)?;
     Ok((!clean.as_os_str().is_empty()).then_some(clean))
+}
+
+fn detect_strip_components(archive_path: &str) -> Result<usize, String> {
+    let file = fs::File::open(archive_path).map_err(|e| format!("open archive: {}", e))?;
+    let decompressor = crate::oci::decompressed_reader(file)
+        .map_err(|e| format!("read archive {}: {}", archive_path, e))?;
+    let mut archive = tar::Archive::new(decompressor);
+    let mut top: Option<std::ffi::OsString> = None;
+    for entry in archive
+        .entries()
+        .map_err(|e| format!("read tar entries: {}", e))?
+    {
+        let entry = entry.map_err(|e| format!("read tar entry: {}", e))?;
+        let kind = entry.header().entry_type();
+        if kind.is_pax_global_extensions()
+            || kind.is_pax_local_extensions()
+            || kind.is_gnu_longname()
+            || kind.is_gnu_longlink()
+        {
+            continue;
+        }
+        let path = entry.path().map_err(|e| format!("get tar path: {}", e))?;
+        let mut names = path.components().filter_map(|c| match c {
+            std::path::Component::Normal(name) => Some(name.to_os_string()),
+            _ => None,
+        });
+        let Some(first) = names.next() else {
+            continue;
+        };
+        if names.next().is_none() && !entry.header().entry_type().is_dir() {
+            return Ok(0);
+        }
+        match &top {
+            Some(existing) if *existing != first => return Ok(0),
+            Some(_) => {}
+            None => top = Some(first),
+        }
+    }
+    Ok(usize::from(top.is_some()))
 }
 
 fn extract_tarball(
     archive_path: &str,
     dest: &str,
-    strip_components: usize,
+    strip: Option<usize>,
     exclude: &[&str],
 ) -> Result<(), String> {
+    let strip_components = match strip {
+        Some(count) => count,
+        None => detect_strip_components(archive_path)?,
+    };
     let root = Path::new(dest);
     fs::create_dir_all(root).map_err(|e| format!("create {}: {}", dest, e))?;
     let file = fs::File::open(archive_path).map_err(|e| format!("open archive: {}", e))?;
@@ -1013,7 +1159,12 @@ fn fix_elf_execute_bits(rootfs: &str) {
 }
 
 fn archive_cache_path(cache_dir: &str, url: &str) -> String {
-    let name = url.rsplit('/').next().unwrap_or("rootfs.tar.xz");
+    let address = url.split(['?', '#']).next().unwrap_or_default();
+    let after_scheme = address.split_once("://").map_or(address, |(_, rest)| rest);
+    let name = match after_scheme.rsplit_once('/') {
+        Some((_, name)) => name,
+        None => "rootfs.tar.xz",
+    };
     let key = format!("{:x}", Sha256::digest(url.as_bytes()));
     format!("{}/{}-{}", cache_dir, &key[..16], name)
 }
@@ -1072,7 +1223,7 @@ async fn fetch_archive(
     use futures_util::StreamExt;
 
     let resp = client.get(url).send().await.map_err(|e| {
-        let mut msg = format!("HTTP request failed: {}", e);
+        let mut msg = format!("HTTP request failed: {}", request_error(&e));
         let mut source: Option<&dyn Error> = e.source();
         while let Some(err) = source {
             msg.push_str(&format!("\n  caused by: {}", err));
@@ -1090,7 +1241,8 @@ async fn fetch_archive(
     let mut downloaded: u64 = 0;
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| Failure::Retry(format!("read chunk: {}", e)))?;
+        let chunk =
+            chunk.map_err(|e| Failure::Retry(format!("read chunk: {}", request_error(&e))))?;
         file.write_all(&chunk)
             .map_err(|e| Failure::Fatal(format!("write chunk: {}", e)))?;
         downloaded += chunk.len() as u64;
@@ -1469,18 +1621,49 @@ fn cleanup_on_failure(rootfs: &str, distro_name: &str) {
     }
 }
 
-fn render_override_plugin(plugin: &DistroPlugin, alias: &str) -> String {
+struct TarballOverride<'a> {
+    arch: &'a str,
+    url: &'a str,
+    sha256: Option<&'a str>,
+}
+
+fn overridden_tarballs(
+    plugin: &DistroPlugin,
+    tarball: Option<&TarballOverride>,
+) -> std::collections::HashMap<String, crate::plugin::TarballInfo> {
+    let mut tarballs = plugin.tarballs.clone();
+    if let Some(over) = tarball {
+        tarballs.insert(
+            over.arch.to_string(),
+            crate::plugin::TarballInfo {
+                url: over.url.to_string(),
+                sha256: over.sha256.unwrap_or_default().to_string(),
+            },
+        );
+    }
+    tarballs
+}
+
+fn render_override_plugin(
+    plugin: &DistroPlugin,
+    alias: &str,
+    tarball: Option<&TarballOverride>,
+) -> String {
     let mut lines = Vec::new();
     lines.push(format!("DISTRO_NAME=\"{} - {}\"", plugin.name, alias));
     if let Some(comment) = &plugin.comment {
         lines.push(format!("DISTRO_COMMENT=\"{}\"", comment));
     }
-    let mut arches: Vec<&String> = plugin.tarballs.keys().collect();
+    let tarballs = overridden_tarballs(plugin, tarball);
+    let mut arches: Vec<&String> = tarballs.keys().collect();
     arches.sort();
     for arch in arches {
-        if let Some(tb) = plugin.tarballs.get(arch) {
+        if let Some(tb) = tarballs.get(arch) {
             lines.push(format!("TARBALL_URL_{}=\"{}\"", arch, tb.url));
-            lines.push(format!("TARBALL_SHA256_{}=\"{}\"", arch, tb.sha256));
+            let unverified = tarball.is_some_and(|o| o.arch == arch.as_str() && o.sha256.is_none());
+            if !unverified {
+                lines.push(format!("TARBALL_SHA256_{}=\"{}\"", arch, tb.sha256));
+            }
         }
     }
     lines.join("\n") + "\n"
@@ -1500,6 +1683,7 @@ fn plugins_for_install(
                 comment: None,
                 tarballs: std::collections::HashMap::new(),
                 has_setup: false,
+                tarball_strip: None,
             });
         }
     }
@@ -1556,7 +1740,7 @@ pub fn command_install(
     let installed_rootfs_dir = get_installed_rootfs_dir();
     let download_cache_dir = get_download_cache_dir();
 
-    // Validate alias format if override-alias given
+    let device_arch = detect_device_arch();
     let mut override_plugin: Option<(String, String, DistroPlugin)> = None;
     let distro_name = if let Some(alias) = override_alias {
         validate_alias_format(alias)?;
@@ -1581,15 +1765,22 @@ pub fn command_install(
             .find(|p| p.alias == distro_name)
             .ok_or_else(|| format!("unknown distribution '{}'", distro_name))?;
 
+        let tarball_override = override_tarball_url.map(|url| TarballOverride {
+            arch: device_arch.as_str(),
+            url,
+            sha256: override_tarball_sha256,
+        });
+
         override_plugin = Some((
             override_alt,
-            render_override_plugin(orig_plugin, alias),
+            render_override_plugin(orig_plugin, alias, tarball_override.as_ref()),
             DistroPlugin {
                 alias: alias.to_string(),
                 name: format!("{} - {}", orig_plugin.name, alias),
                 comment: orig_plugin.comment.clone(),
-                tarballs: orig_plugin.tarballs.clone(),
+                tarballs: overridden_tarballs(orig_plugin, tarball_override.as_ref()),
                 has_setup: false,
+                tarball_strip: orig_plugin.tarball_strip,
             },
         ));
 
@@ -1651,9 +1842,6 @@ pub fn command_install(
 
     refuse_unfinished_install_in(&get_oci_containers_dir(), &distro_name)?;
 
-    // Detect device architecture
-    let device_arch = detect_device_arch();
-
     msg_status(&format!("Installing {}...", plugin.name));
 
     let populate = || {
@@ -1706,7 +1894,7 @@ pub fn command_install(
             msg_status("Using cached rootfs archive...");
         } else {
             msg_status("Downloading rootfs archive...");
-            msg_status(&format!("URL: {}", tarball_url));
+            msg_status(&format!("URL: {}", crate::oci::redact_url(&tarball_url)));
             println!();
             if let Err(e) = download_file(&tarball_url, &archive_path, 3) {
                 println!();
@@ -1731,7 +1919,7 @@ pub fn command_install(
         // Extract
         msg_status("Extracting rootfs, please wait...");
 
-        if let Err(e) = extract_tarball(&archive_path, &rootfs, 1, &["dev"]) {
+        if let Err(e) = extract_tarball(&archive_path, &rootfs, plugin.tarball_strip, &["dev"]) {
             msg_error(&format!("Extracting the rootfs failed: {}", e));
             if tarball_sha256.is_empty() {
                 let _ = fs::remove_file(&archive_path);
@@ -1774,6 +1962,128 @@ pub fn command_install(
 
 #[cfg(test)]
 mod tests {
+    fn override_base_plugin(arches: &[&str]) -> DistroPlugin {
+        let mut tarballs = std::collections::HashMap::new();
+        for arch in arches {
+            tarballs.insert(
+                arch.to_string(),
+                crate::plugin::TarballInfo {
+                    url: format!("https://example.invalid/{}.tar.xz", arch),
+                    sha256: format!("orig{}", arch),
+                },
+            );
+        }
+        DistroPlugin {
+            alias: "base".to_string(),
+            name: "Base".to_string(),
+            comment: None,
+            tarballs,
+            has_setup: false,
+            tarball_strip: None,
+        }
+    }
+
+    #[test]
+    fn an_override_install_writes_the_tarball_url_for_this_arch() {
+        let plugin = override_base_plugin(&[]);
+        let text = render_override_plugin(
+            &plugin,
+            "x",
+            Some(&TarballOverride {
+                arch: "aarch64",
+                url: "https://example.invalid/o.tar.xz",
+                sha256: Some("abc"),
+            }),
+        );
+        assert!(text.contains("TARBALL_URL_aarch64=\"https://example.invalid/o.tar.xz\"\n"));
+        assert!(text.contains("TARBALL_SHA256_aarch64=\"abc\"\n"));
+        let no_sha = render_override_plugin(
+            &plugin,
+            "x",
+            Some(&TarballOverride {
+                arch: "aarch64",
+                url: "https://example.invalid/o.tar.xz",
+                sha256: None,
+            }),
+        );
+        assert!(no_sha.contains("TARBALL_URL_aarch64="));
+        assert!(!no_sha.contains("TARBALL_SHA256"));
+    }
+
+    #[test]
+    fn an_override_plugin_parses_back_with_its_url() {
+        let dir = unique_temp_dir("pr-cli-override-parse");
+        fs::create_dir_all(&dir).expect("create dir");
+        let path = dir.join("x.override.sh");
+        let over = TarballOverride {
+            arch: "x86_64",
+            url: "https://example.invalid/o.tar.xz",
+            sha256: Some("abc"),
+        };
+        fs::write(
+            &path,
+            render_override_plugin(&override_base_plugin(&[]), "x", Some(&over)),
+        )
+        .expect("write");
+        let parsed = crate::plugin::parse_plugin(&path).expect("parse");
+        let tb = parsed.tarballs.get("x86_64").expect("tarball");
+        assert_eq!(tb.url, "https://example.invalid/o.tar.xz");
+        assert_eq!(tb.sha256, "abc");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn list_does_not_warn_about_an_override_install() {
+        let dir = unique_temp_dir("pr-cli-override-list");
+        fs::create_dir_all(&dir).expect("create dir");
+        let over = TarballOverride {
+            arch: "aarch64",
+            url: "https://example.invalid/o.tar.xz",
+            sha256: None,
+        };
+        let plain = render_override_plugin(&override_base_plugin(&[]), "x", None);
+        fs::write(dir.join("x.override.sh"), &plain).expect("write");
+        let (_, before) = crate::plugin::load_plugins_checked(&dir);
+        assert_eq!(before.len(), 1);
+        fs::write(
+            dir.join("x.override.sh"),
+            render_override_plugin(&override_base_plugin(&[]), "x", Some(&over)),
+        )
+        .expect("write");
+        let (plugins, errors) = crate::plugin::load_plugins_checked(&dir);
+        assert!(errors.is_empty(), "{:?}", errors);
+        assert_eq!(plugins.len(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_override_keeps_other_arches_of_the_original_plugin() {
+        let plugin = override_base_plugin(&["aarch64", "x86_64"]);
+        let over = TarballOverride {
+            arch: "aarch64",
+            url: "https://example.invalid/o.tar.xz",
+            sha256: Some("new"),
+        };
+        let text = render_override_plugin(&plugin, "x", Some(&over));
+        assert!(text.contains("TARBALL_URL_x86_64=\"https://example.invalid/x86_64.tar.xz\""));
+        assert!(text.contains("TARBALL_SHA256_x86_64=\"origx86_64\""));
+        assert!(text.contains("TARBALL_URL_aarch64=\"https://example.invalid/o.tar.xz\""));
+        assert!(text.contains("TARBALL_SHA256_aarch64=\"new\""));
+        assert!(!text.contains("origaarch64"));
+        assert!(!text.contains("https://example.invalid/aarch64.tar.xz"));
+        let merged = overridden_tarballs(&plugin, Some(&over));
+        assert_eq!(merged["aarch64"].sha256, "new");
+        assert_eq!(merged["x86_64"].sha256, "origx86_64");
+        let bare = TarballOverride {
+            sha256: None,
+            ..over
+        };
+        assert_eq!(
+            overridden_tarballs(&plugin, Some(&bare))["aarch64"].sha256,
+            ""
+        );
+    }
+
     use super::*;
     use crate::install_marker::BUSY;
     use std::os::unix::fs::PermissionsExt;
@@ -1798,6 +2108,7 @@ mod tests {
         File(&'a str, &'a [u8], u32),
         Symlink(&'a str, &'a str),
         Hardlink(&'a str, &'a str),
+        PaxGlobal(&'a [u8]),
     }
 
     fn write_raw_xz_tar(path: &Path, entries: &[RawEntry]) {
@@ -1824,6 +2135,13 @@ mod tests {
                 RawEntry::File(n, d, m) => (n, None, tar::EntryType::Regular, d, *m),
                 RawEntry::Symlink(n, t) => (n, Some(t), tar::EntryType::Symlink, &[], 0o777),
                 RawEntry::Hardlink(n, t) => (n, Some(t), tar::EntryType::Link, &[], 0o644),
+                RawEntry::PaxGlobal(d) => (
+                    "pax_global_header",
+                    None,
+                    tar::EntryType::XGlobalHeader,
+                    d,
+                    0o666,
+                ),
             };
             let gnu = header.as_gnu_mut().expect("gnu header");
             gnu.name[..name.len()].copy_from_slice(name.as_bytes());
@@ -1861,7 +2179,7 @@ mod tests {
         extract_tarball(
             archive.to_str().unwrap(),
             rootfs.to_str().unwrap(),
-            1,
+            Some(1),
             &["dev"],
         )
         .expect("extract");
@@ -1892,7 +2210,12 @@ mod tests {
         write_raw_xz_tar(&archive, &[RawEntry::File("top/../escape", b"x", 0o644)]);
         let rootfs = tmp.join("rootfs");
 
-        let result = extract_tarball(archive.to_str().unwrap(), rootfs.to_str().unwrap(), 1, &[]);
+        let result = extract_tarball(
+            archive.to_str().unwrap(),
+            rootfs.to_str().unwrap(),
+            Some(1),
+            &[],
+        );
 
         assert!(result.is_err());
         assert!(!tmp.join("escape").exists());
@@ -1915,8 +2238,13 @@ mod tests {
         );
         let rootfs = tmp.join("rootfs");
 
-        extract_tarball(archive.to_str().unwrap(), rootfs.to_str().unwrap(), 1, &[])
-            .expect("extract");
+        extract_tarball(
+            archive.to_str().unwrap(),
+            rootfs.to_str().unwrap(),
+            Some(1),
+            &[],
+        )
+        .expect("extract");
 
         assert!(!outside.join("planted").exists());
         let rerooted = rootfs
@@ -1940,8 +2268,13 @@ mod tests {
         );
         let rootfs = tmp.join("rootfs");
 
-        extract_tarball(archive.to_str().unwrap(), rootfs.to_str().unwrap(), 1, &[])
-            .expect("extract");
+        extract_tarball(
+            archive.to_str().unwrap(),
+            rootfs.to_str().unwrap(),
+            Some(1),
+            &[],
+        )
+        .expect("extract");
 
         assert_eq!(fs::read(rootfs.join("ro/f")).unwrap(), b"ok");
         let _ = fs::remove_dir_all(&tmp);
@@ -1964,8 +2297,13 @@ mod tests {
         );
         let rootfs = tmp.join("rootfs");
 
-        extract_tarball(archive.to_str().unwrap(), rootfs.to_str().unwrap(), 1, &[])
-            .expect("extract");
+        extract_tarball(
+            archive.to_str().unwrap(),
+            rootfs.to_str().unwrap(),
+            Some(1),
+            &[],
+        )
+        .expect("extract");
 
         assert_eq!(fs::read(rootfs.join("run/lock")).unwrap(), b"x");
         assert_eq!(fs::read(rootfs.join("run/lock2")).unwrap(), b"x");
@@ -1989,8 +2327,13 @@ mod tests {
         );
         let rootfs = tmp.join("rootfs");
 
-        extract_tarball(archive.to_str().unwrap(), rootfs.to_str().unwrap(), 1, &[])
-            .expect("extract");
+        extract_tarball(
+            archive.to_str().unwrap(),
+            rootfs.to_str().unwrap(),
+            Some(1),
+            &[],
+        )
+        .expect("extract");
 
         let intermediate = rootfs.join(".l2s/.l2s.perl0001");
         assert_eq!(
@@ -2026,8 +2369,13 @@ mod tests {
             ],
         );
 
-        extract_tarball(archive.to_str().unwrap(), rootfs.to_str().unwrap(), 1, &[])
-            .expect("extract");
+        extract_tarball(
+            archive.to_str().unwrap(),
+            rootfs.to_str().unwrap(),
+            Some(1),
+            &[],
+        )
+        .expect("extract");
 
         assert_eq!(fs::read_dir(&outside).expect("read outside").count(), 0);
         assert!(fs::symlink_metadata(rootfs.join(".l2s"))
@@ -2049,7 +2397,12 @@ mod tests {
         );
         let rootfs = tmp.join("rootfs");
 
-        let result = extract_tarball(archive.to_str().unwrap(), rootfs.to_str().unwrap(), 1, &[]);
+        let result = extract_tarball(
+            archive.to_str().unwrap(),
+            rootfs.to_str().unwrap(),
+            Some(1),
+            &[],
+        );
 
         assert!(result.is_err());
         assert!(!rootfs.join("stolen").exists());
@@ -2204,6 +2557,95 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    fn secret_url(base: &str) -> String {
+        format!(
+            "{}/rootfs.tar.xz?token=secret#secret",
+            base.replacen("http://", "http://user:secret@", 1)
+        )
+    }
+
+    #[test]
+    fn a_failed_download_never_shows_the_url_secret() {
+        use crate::test_http::*;
+        let tmp = unique_temp_dir("pr-cli-download-secret");
+        fs::create_dir_all(&tmp).expect("tmp");
+        let missing = serve(vec![status("404 Not Found")]);
+
+        let err = download_file_with(
+            &secret_url(&missing.base),
+            &tmp.join("rootfs.tar.xz"),
+            quick_retry(1),
+        )
+        .expect_err("404");
+        assert!(!err.contains("secret"), "{}", err);
+        assert!(err.contains("/rootfs.tar.xz"), "{}", err);
+
+        let client = crate::oci::http_client("pr-cli/0.1", std::time::Duration::from_secs(5))
+            .expect("client");
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let body = archive_body();
+        let failing = serve(vec![status("500 Internal Server Error")]);
+        let cut = serve(vec![Step::Truncated {
+            body: body.clone(),
+            sent: body.len() / 2,
+        }]);
+        let redirected = serve(vec![redirect(&secret_url(&closed_base()))]);
+        for (url, names_the_file) in [
+            (secret_url(&failing.base), true),
+            (secret_url(&cut.base), false),
+            (secret_url(&closed_base()), true),
+            (format!("{}/rootfs.tar.xz", redirected.base), true),
+        ] {
+            let message = match rt.block_on(fetch_archive(&client, &url, &tmp.join("partial"))) {
+                Ok(()) => panic!("{} downloaded", url),
+                Err(crate::oci::Failure::Retry(m))
+                | Err(crate::oci::Failure::Fatal(m))
+                | Err(crate::oci::Failure::Unauthorized(m)) => m,
+            };
+            assert!(!message.contains("secret"), "{}", message);
+            assert_eq!(
+                message.contains("/rootfs.tar.xz"),
+                names_the_file,
+                "{}",
+                message
+            );
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_failed_registry_request_never_shows_the_redirect_secret() {
+        use crate::test_http::*;
+        let client = crate::oci::http_client("pr-cli/0.1", std::time::Duration::from_secs(5))
+            .expect("client");
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let manifest = serve(vec![redirect(&secret_url(&closed_base()))]);
+        let config = serve(vec![redirect(&secret_url(&closed_base()))]);
+
+        let err = rt
+            .block_on(fetch_manifest_json(
+                &client,
+                &format!("{}/v2/x/manifests/latest", manifest.base),
+                None,
+                quick_retry(1),
+            ))
+            .map(|_| ())
+            .expect_err("manifest fails");
+        assert!(!err.contains("secret"), "{}", err);
+
+        let mut token = None;
+        let err = rt
+            .block_on(fetch_image_config(
+                &client,
+                &format!("{}/v2/x/blobs/sha256:c", config.base),
+                "sha256:c",
+                &mut token,
+            ))
+            .map(|_| ())
+            .expect_err("config fails");
+        assert!(!err.contains("secret"), "{}", err);
+    }
+
     #[test]
     fn a_missing_archive_is_not_retried() {
         use crate::test_http::*;
@@ -2220,6 +2662,45 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(server.requests().len(), 1);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn the_archive_cache_name_keeps_no_query_fragment_or_userinfo() {
+        let tmp = unique_temp_dir("pr-cli-cache-name-query");
+        fs::create_dir_all(&tmp).expect("tmp");
+        let cache = tmp.to_string_lossy().into_owned();
+        let plain = archive_cache_path(&cache, "https://a.example/x/rootfs.tar.xz");
+        for url in [
+            "https://a.example/x/rootfs.tar.xz?token=secret",
+            "https://a.example/x/rootfs.tar.xz#token=secret",
+            "https://a.example/x/rootfs.tar.xz?X-Amz-Signature=secret&token=secret#frag",
+            "https://user:token=secret@a.example",
+        ] {
+            let path = archive_cache_path(&cache, url);
+            assert!(!path.contains("secret"), "{}", path);
+            assert!(!path.contains('?') && !path.contains('#'), "{}", path);
+            assert_ne!(path, plain, "{}", url);
+            fs::write(&path, b"BZh9").expect("seed archive");
+            let err = extract_tarball(&path, &tmp.join("dest").to_string_lossy(), None, &[])
+                .expect_err("bzip2 refused");
+            assert!(err.starts_with("read archive "), "{}", err);
+            assert!(!err.contains("secret"), "{}", err);
+        }
+        assert!(
+            archive_cache_path(&cache, "https://a.example/x/rootfs.tar.xz?token=secret")
+                .ends_with("-rootfs.tar.xz")
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn the_archive_cache_name_of_a_url_without_a_query_is_unchanged() {
+        let url = "https://a.example/x/rootfs.tar.xz";
+        let key = format!("{:x}", Sha256::digest(url.as_bytes()));
+        assert_eq!(
+            archive_cache_path("/cache", url),
+            format!("/cache/{}-rootfs.tar.xz", &key[..16])
+        );
     }
 
     #[test]
@@ -2503,6 +2984,137 @@ mod tests {
             [served.config_path.clone(), served.layer_path.clone()]
         );
         assert_eq!(served.selected_architecture.as_deref(), Some("arm64"));
+    }
+
+    #[test]
+    fn oci_provenance_survives_tag_change_and_cache_clear() {
+        use crate::test_http::*;
+
+        let (layer, layer_digest) = gzip_layer("etc/os-release", b"ID=box\n");
+        let first_config = br#"{"os":"linux","architecture":"arm64v8"}"#;
+        let first = image_manifest(&digest_of(first_config), &layer_digest);
+        let second = [
+            image_manifest(&digest_of(ARM64_CONFIG), &layer_digest).as_slice(),
+            b"\n",
+        ]
+        .concat();
+        let first_digest = digest_of(&first);
+        let second_digest = digest_of(&second);
+        let index = index_bytes(&second_digest);
+        let index = String::from_utf8(index)
+            .expect("index JSON")
+            .replace(r#""architecture":"arm64""#, r#""architecture":"arm64-v8""#);
+        let index_digest = digest_of(index.as_bytes());
+        let server = serve(vec![
+            ok(&first),
+            ok(first_config),
+            ok(&layer),
+            ok(index.as_bytes()),
+            ok(&second),
+            ok(ARM64_CONFIG),
+        ]);
+        let resolved = ResolvedOciReference {
+            registry_base: server.base.clone(),
+            repository: "library/box".to_string(),
+            reference: "latest".to_string(),
+            digest_reference: false,
+        };
+        let guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let base = unique_temp_dir("oci-provenance");
+        std::env::set_var("APP_PREFIX", base.join("usr"));
+        std::env::set_var("DISTRO_ARCH", "aarch64");
+
+        let first_result = install_oci_container("first", || {
+            populate_oci_container("box:latest", &resolved, "first")
+        });
+        let second_result = install_oci_container("second", || {
+            populate_oci_container("box:latest", &resolved, "second")
+        });
+        let clear_result = crate::commands_extra::command_clear_cache();
+        let first_record = fs::read(get_oci_container_manifest_path("first"));
+        let second_record = fs::read(get_oci_container_manifest_path("second"));
+
+        std::env::remove_var("APP_PREFIX");
+        std::env::remove_var("DISTRO_ARCH");
+        drop(guard);
+        let _ = fs::remove_dir_all(base);
+
+        first_result.expect("first install");
+        second_result.expect("second install");
+        clear_result.expect("clear downloads");
+        let first_record: serde_json::Value =
+            serde_json::from_slice(&first_record.expect("first record")).expect("metadata JSON");
+        let second_record: serde_json::Value =
+            serde_json::from_slice(&second_record.expect("second record")).expect("metadata JSON");
+        assert_eq!(
+            first_record["provenance"],
+            serde_json::json!({
+            "manifest_digest": first_digest,
+                "index_digest": null,
+                "os": "linux",
+                "variant": "v8",
+            })
+        );
+        assert_eq!(
+            second_record["provenance"],
+            serde_json::json!({
+                "manifest_digest": second_digest,
+                "index_digest": index_digest,
+                "os": "linux",
+                "variant": "v8",
+            })
+        );
+    }
+
+    #[test]
+    fn unsuccessful_oci_installs_publish_no_install_record() {
+        use crate::test_http::*;
+
+        let (layer, layer_digest) = gzip_layer("bin/file", b"unused");
+        let manifest = image_manifest(&digest_of(ARM64_CONFIG), &layer_digest);
+        let server = serve(vec![
+            ok(&manifest),
+            ok(ARM64_CONFIG),
+            ok(&layer),
+            ok(&manifest),
+        ]);
+        let resolved = ResolvedOciReference {
+            registry_base: server.base.clone(),
+            repository: "library/box".to_string(),
+            reference: "latest".to_string(),
+            digest_reference: false,
+        };
+        let guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let base = unique_temp_dir("oci-provenance-failure");
+        std::env::set_var("APP_PREFIX", base.join("usr"));
+        std::env::set_var("DISTRO_ARCH", "aarch64");
+
+        let result = install_oci_container("box", || {
+            populate_oci_container("box:latest", &resolved, "box")
+        });
+        let wrong_pin = ResolvedOciReference {
+            reference: digest_of(b"different manifest"),
+            digest_reference: true,
+            ..resolved
+        };
+        let pinned_result = install_oci_container("pinned", || {
+            populate_oci_container("box", &wrong_pin, "pinned")
+        });
+        let unpublished = ["box", "pinned"].map(|alias| {
+            !Path::new(&get_oci_container_manifest_path(alias)).exists()
+                && resolve_installed_rootfs(alias).is_none()
+        });
+
+        std::env::remove_var("APP_PREFIX");
+        std::env::remove_var("DISTRO_ARCH");
+        drop(guard);
+        let _ = fs::remove_dir_all(base);
+
+        assert!(result.expect_err("missing etc").contains("missing /etc"));
+        assert!(pinned_result
+            .expect_err("manifest mismatch")
+            .contains("does not match digest"));
+        assert_eq!(unpublished, [true, true]);
     }
 
     #[test]
@@ -2877,6 +3489,7 @@ mod tests {
             comment: None,
             tarballs: std::collections::HashMap::new(),
             has_setup: false,
+            tarball_strip: None,
         }
     }
 
@@ -3013,6 +3626,33 @@ mod tests {
         assert_eq!(fs::read_dir(&outside).expect("read outside").count(), 0);
         let rerooted = rootfs.join(outside.strip_prefix("/").unwrap());
         assert!(rerooted.join(".loadavg").is_file());
+        let _ = fs::remove_dir_all(tmp_dir);
+    }
+
+    #[test]
+    fn install_keeps_a_hard_linked_passwd() {
+        let tmp_dir = unique_temp_dir("pr-cli-write-config-l2s-passwd");
+        let rootfs = tmp_dir.join("rootfs");
+        fs::create_dir_all(rootfs.join("etc")).expect("create etc");
+        fs::write(rootfs.join("etc/passwd"), "root:x:0:0:root:/root:/bin/sh\n")
+            .expect("seed passwd");
+        crate::oci::link_inside_root(
+            &rootfs,
+            Path::new("etc/passwd-"),
+            Path::new("etc/passwd"),
+            true,
+        )
+        .expect("link passwd-");
+
+        write_config_files(rootfs.to_str().expect("path"), None).expect("write config");
+
+        let passwd = fs::read_to_string(rootfs.join("etc/passwd")).expect("read passwd");
+        assert!(
+            passwd.starts_with("root:x:0:0:root:/root:/bin/sh\n"),
+            "{}",
+            passwd
+        );
+        assert!(passwd.contains("\naid_"), "{}", passwd);
         let _ = fs::remove_dir_all(tmp_dir);
     }
 
@@ -3633,6 +4273,27 @@ mod tests {
     }
 
     #[test]
+    fn install_refuses_a_symlinked_container_directory() {
+        with_test_prefix("pr-cli-install-symlinked", GOOD_PLUGIN, |prefix| {
+            seed_good_archive(prefix);
+            let legacy = prefix.join("var/lib/pr/installed-rootfs");
+            let elsewhere = prefix.join("elsewhere");
+            fs::create_dir_all(&elsewhere).expect("elsewhere");
+            fs::write(elsewhere.join("precious"), b"data").expect("seed");
+            drop(InstallMarker::claim(&legacy, "testdistro").expect("mark"));
+            std::os::unix::fs::symlink(&elsewhere, legacy.join("testdistro")).expect("symlink");
+
+            let err = command_install("testdistro", None, None, None).expect_err("refused");
+
+            assert_eq!(err, "'testdistro' is a symbolic link; refusing");
+            assert!(fs::symlink_metadata(legacy.join("testdistro"))
+                .unwrap()
+                .is_symlink());
+            assert_eq!(fs::read(elsewhere.join("precious")).unwrap(), b"data");
+        });
+    }
+
+    #[test]
     fn an_oci_install_refuses_a_name_another_install_is_using() {
         with_test_prefix("pr-cli-install-oci-running", GOOD_PLUGIN, |prefix| {
             let containers = prefix.join("var/lib/pr/containers");
@@ -3704,6 +4365,33 @@ mod tests {
 
             assert!(!dir.join("rootfs/half-written").exists());
             assert!(resolve_installed_rootfs("box").is_some());
+        });
+    }
+
+    #[test]
+    fn an_install_refuses_while_a_backup_holds_the_lock() {
+        use std::os::unix::io::AsRawFd;
+        with_test_prefix("pr-cli-install-backup-lock", GOOD_PLUGIN, |prefix| {
+            let containers = prefix.join("var/lib/pr/containers");
+            let dir = containers.join("box");
+            drop(InstallMarker::claim(&containers, "box").expect("mark"));
+            fs::create_dir_all(dir.join("rootfs/etc")).expect("rootfs");
+            fs::write(dir.join("rootfs/kept"), b"x").expect("file");
+            let backup = fs::File::open(&dir).expect("open dir");
+            assert_eq!(
+                unsafe { libc::flock(backup.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) },
+                0
+            );
+
+            let result = install_oci_container("box", || Ok(()));
+
+            drop(backup);
+            assert_eq!(result, Err("backup running".to_string()));
+            assert!(dir.join("rootfs/kept").is_file());
+            assert_eq!(
+                pending_install(&containers, "box"),
+                Some(PendingInstall::Interrupted)
+            );
         });
     }
 
@@ -3856,6 +4544,476 @@ mod tests {
         assert_eq!(platform.os, "linux");
         assert_eq!(platform.architecture, "arm64");
         assert_eq!(platform.variant.as_deref(), Some("v8"));
+    }
+
+    fn extract_with(entries: &[RawEntry], strip: Option<usize>, label: &str) -> PathBuf {
+        let tmp = unique_temp_dir(label);
+        fs::create_dir_all(&tmp).expect("mkdir tmp");
+        let archive = tmp.join("rootfs.tar.xz");
+        write_raw_xz_tar(&archive, entries);
+        let rootfs = tmp.join("rootfs");
+        extract_tarball(
+            archive.to_str().unwrap(),
+            rootfs.to_str().unwrap(),
+            strip,
+            &[],
+        )
+        .expect("extract");
+        rootfs
+    }
+
+    #[test]
+    fn a_tarball_without_a_top_directory_unpacks_in_place() {
+        let rootfs = extract_with(
+            &[
+                RawEntry::Dir("etc/"),
+                RawEntry::File("etc/os-release", b"ID=flat\n", 0o644),
+                RawEntry::File("bin/sh", b"sh", 0o755),
+            ],
+            None,
+            "pr-cli-extract-flat",
+        );
+
+        assert_eq!(
+            fs::read(rootfs.join("etc/os-release")).unwrap(),
+            b"ID=flat\n"
+        );
+        assert!(rootfs.join("bin/sh").exists());
+        let _ = fs::remove_dir_all(rootfs.parent().unwrap());
+    }
+
+    #[test]
+    fn a_single_top_directory_behind_dot_slash_is_stripped() {
+        let rootfs = extract_with(
+            &[
+                RawEntry::Dir("./"),
+                RawEntry::Dir("./top/"),
+                RawEntry::File("./top/etc/os-release", b"ID=dot\n", 0o644),
+            ],
+            None,
+            "pr-cli-extract-dot",
+        );
+
+        assert_eq!(
+            fs::read(rootfs.join("etc/os-release")).unwrap(),
+            b"ID=dot\n"
+        );
+        let _ = fs::remove_dir_all(rootfs.parent().unwrap());
+    }
+
+    #[test]
+    fn a_top_level_file_beside_a_directory_is_not_stripped() {
+        let rootfs = extract_with(
+            &[
+                RawEntry::File("top/etc/os-release", b"ID=two\n", 0o644),
+                RawEntry::File("README", b"hi", 0o644),
+            ],
+            None,
+            "pr-cli-extract-beside",
+        );
+
+        assert!(rootfs.join("top/etc/os-release").exists());
+        assert!(rootfs.join("README").exists());
+        let _ = fs::remove_dir_all(rootfs.parent().unwrap());
+    }
+
+    #[test]
+    fn two_top_directories_are_not_stripped() {
+        let rootfs = extract_with(
+            &[
+                RawEntry::File("a/x", b"1", 0o644),
+                RawEntry::File("b/y", b"2", 0o644),
+            ],
+            None,
+            "pr-cli-extract-two",
+        );
+
+        assert!(rootfs.join("a/x").exists());
+        assert!(rootfs.join("b/y").exists());
+        let _ = fs::remove_dir_all(rootfs.parent().unwrap());
+    }
+
+    #[test]
+    fn a_lone_top_level_file_is_not_stripped() {
+        let rootfs = extract_with(
+            &[RawEntry::File("README", b"hi", 0o644)],
+            None,
+            "pr-cli-extract-lone",
+        );
+
+        assert!(rootfs.join("README").exists());
+        let _ = fs::remove_dir_all(rootfs.parent().unwrap());
+    }
+
+    #[test]
+    fn the_plugin_strip_count_is_used() {
+        let rootfs = extract_with(
+            &[
+                RawEntry::File("a/b/etc/os-release", b"ID=deep\n", 0o644),
+                RawEntry::Hardlink("a/b/etc/alias", "a/b/etc/os-release"),
+            ],
+            Some(2),
+            "pr-cli-extract-two-strip",
+        );
+
+        assert_eq!(
+            fs::read(rootfs.join("etc/os-release")).unwrap(),
+            b"ID=deep\n"
+        );
+        assert_eq!(fs::read(rootfs.join("etc/alias")).unwrap(), b"ID=deep\n");
+        let _ = fs::remove_dir_all(rootfs.parent().unwrap());
+    }
+
+    #[test]
+    fn a_strip_count_of_zero_keeps_the_top_directory() {
+        let rootfs = extract_with(
+            &[RawEntry::File("top/etc/os-release", b"x", 0o644)],
+            Some(0),
+            "pr-cli-extract-zero",
+        );
+
+        assert!(rootfs.join("top/etc/os-release").exists());
+        let _ = fs::remove_dir_all(rootfs.parent().unwrap());
+    }
+
+    fn manifest_url(base: &str) -> String {
+        format!("{}/v2/x/manifests/latest", base)
+    }
+
+    fn fetch_manifest(url: &str, retry: crate::oci::Retry) -> Result<(), String> {
+        let client = crate::oci::http_client("pr-cli/0.1", std::time::Duration::from_secs(5))
+            .expect("client");
+        tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(fetch_manifest_json(&client, url, None, retry))
+            .map(|_| ())
+    }
+
+    #[test]
+    fn a_manifest_fetch_retries_a_503() {
+        use crate::test_http::*;
+        let server = serve(vec![
+            status("503 Service Unavailable"),
+            ok(br#"{"schemaVersion":2}"#),
+        ]);
+
+        fetch_manifest(&manifest_url(&server.base), quick_retry(3)).expect("second try succeeds");
+
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    #[test]
+    fn a_manifest_fetch_gives_up_after_its_attempts() {
+        use crate::test_http::*;
+        let server = serve(vec![
+            status("500 Internal Server Error"),
+            status("500 Internal Server Error"),
+            ok(br#"{"schemaVersion":2}"#),
+        ]);
+
+        let err = fetch_manifest(&manifest_url(&server.base), quick_retry(2)).expect_err("fails");
+
+        assert!(err.contains("HTTP 500"), "{}", err);
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    #[test]
+    fn a_missing_manifest_is_not_retried() {
+        use crate::test_http::*;
+        let server = serve(vec![status("404 Not Found"), ok(br#"{"schemaVersion":2}"#)]);
+
+        let err = fetch_manifest(&manifest_url(&server.base), quick_retry(3)).expect_err("fails");
+
+        assert!(err.contains("HTTP 404"), "{}", err);
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn an_unauthorized_manifest_without_a_challenge_is_not_retried() {
+        use crate::test_http::*;
+        let server = serve(vec![
+            status("401 Unauthorized"),
+            ok(br#"{"schemaVersion":2}"#),
+        ]);
+
+        let err = fetch_manifest(&manifest_url(&server.base), quick_retry(3)).expect_err("fails");
+
+        assert!(err.contains("HTTP 401"), "{}", err);
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    fn denied_with(challenge: &str) -> crate::test_http::Step {
+        crate::test_http::Step::Reply {
+            status: "401 Unauthorized",
+            headers: vec![("WWW-Authenticate".to_string(), challenge.to_string())],
+            body: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_manifest_fetch_answers_a_bearer_challenge() {
+        use crate::test_http::*;
+        let auth = serve(vec![ok(br#"{"token":"fresh"}"#)]);
+        let server = serve(vec![
+            denied_with(&format!("Bearer realm=\"{}/token\"", auth.base)),
+            ok(br#"{"schemaVersion":2}"#),
+        ]);
+
+        fetch_manifest(&manifest_url(&server.base), quick_retry(1)).expect("authorized");
+
+        let seen = server.requests();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].authorization, None);
+        assert_eq!(seen[1].authorization.as_deref(), Some("Bearer fresh"));
+    }
+
+    #[test]
+    fn a_second_manifest_challenge_is_final() {
+        use crate::test_http::*;
+        let auth = serve(vec![
+            ok(br#"{"token":"fresh"}"#),
+            ok(br#"{"token":"again"}"#),
+        ]);
+        let challenge = format!("Bearer realm=\"{}/token\"", auth.base);
+        let server = serve(vec![
+            denied_with(&challenge),
+            denied_with(&challenge),
+            ok(br#"{"schemaVersion":2}"#),
+        ]);
+
+        let err = fetch_manifest(&manifest_url(&server.base), quick_retry(1)).expect_err("fails");
+
+        assert!(err.contains("HTTP 401"), "{}", err);
+        assert_eq!(server.requests().len(), 2);
+        assert_eq!(auth.requests().len(), 1);
+    }
+
+    #[test]
+    fn an_unsupported_manifest_challenge_is_reported() {
+        use crate::test_http::*;
+        let server = serve(vec![denied_with(r#"Basic realm="x""#)]);
+
+        let err = fetch_manifest(&manifest_url(&server.base), quick_retry(1)).expect_err("fails");
+
+        assert!(err.contains("unsupported WWW-Authenticate"), "{}", err);
+    }
+
+    #[test]
+    fn a_streamed_oversized_manifest_is_refused() {
+        use crate::test_http::*;
+        let mut body = br#"{"schemaVersion":2}"#.to_vec();
+        body.resize(MAX_MANIFEST_BYTES + 1, b' ');
+        let server = serve(vec![Step::Chunked { body }]);
+
+        let err = fetch_manifest(&manifest_url(&server.base), quick_retry(1)).expect_err("fails");
+
+        assert!(err.contains("larger than"), "{}", err);
+    }
+
+    #[test]
+    fn a_streamed_manifest_of_exactly_the_cap_is_accepted() {
+        use crate::test_http::*;
+        let mut body = br#"{"schemaVersion":2}"#.to_vec();
+        body.resize(MAX_MANIFEST_BYTES, b' ');
+        let server = serve(vec![Step::Chunked { body }]);
+
+        fetch_manifest(&manifest_url(&server.base), quick_retry(1)).expect("at the cap");
+    }
+
+    #[test]
+    fn an_image_config_error_never_shows_the_url_secret() {
+        use crate::test_http::*;
+        let client = crate::oci::http_client("pr-cli/0.1", std::time::Duration::from_secs(5))
+            .expect("client");
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let good = b"{}".to_vec();
+        let sha = |bytes: &[u8]| {
+            format!(
+                "sha256:{}",
+                Sha256::digest(bytes)
+                    .iter()
+                    .map(|b| format!("{:02x}", b))
+                    .collect::<String>()
+            )
+        };
+        let digest = sha(&good);
+        let mut huge = vec![b' '; MAX_IMAGE_CONFIG_BYTES + 1];
+        huge[0] = b'{';
+        let cases: Vec<(Step, String, &str)> = vec![
+            (ok(b"other"), digest.clone(), "does not match"),
+            (Step::Chunked { body: huge }, digest.clone(), "larger than"),
+            (ok(b"[1]"), sha(b"[1]"), "decode"),
+        ];
+        for (step, digest, expect) in cases {
+            let server = serve(vec![step]);
+            let url = format!("{}/c?token=secret", server.base);
+            let mut token = None;
+            let err = rt
+                .block_on(fetch_image_config(&client, &url, &digest, &mut token))
+                .map(|_| ())
+                .expect_err("fails");
+            assert!(err.contains(expect), "{}", err);
+            assert!(!err.contains("secret"), "{}", err);
+        }
+        let url = format!("{}/c?token=secret", closed_base());
+        let err = rt
+            .block_on(fetch_image_config(&client, &url, &digest, &mut None))
+            .map(|_| ())
+            .expect_err("refused");
+        assert!(!err.contains("secret"), "{}", err);
+    }
+
+    fn config_digest(bytes: &[u8]) -> String {
+        format!(
+            "sha256:{}",
+            Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{:02x}", b))
+                .collect::<String>()
+        )
+    }
+
+    #[test]
+    fn an_image_config_fetch_answers_a_bearer_challenge() {
+        use crate::test_http::*;
+        let client = crate::oci::http_client("pr-cli/0.1", std::time::Duration::from_secs(5))
+            .expect("client");
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let auth = serve(vec![ok(br#"{"token":"fresh"}"#)]);
+        let server = serve(vec![
+            denied_with(&format!("Bearer realm=\"{}/token\"", auth.base)),
+            ok(b"{}"),
+        ]);
+        let mut token = None;
+
+        rt.block_on(fetch_image_config(
+            &client,
+            &format!("{}/c", server.base),
+            &config_digest(b"{}"),
+            &mut token,
+        ))
+        .map(|_| ())
+        .expect("authorized");
+
+        assert_eq!(token.as_deref(), Some("fresh"));
+        assert_eq!(
+            server.requests()[1].authorization.as_deref(),
+            Some("Bearer fresh")
+        );
+    }
+
+    #[test]
+    fn a_second_image_config_challenge_is_final() {
+        use crate::test_http::*;
+        let client = crate::oci::http_client("pr-cli/0.1", std::time::Duration::from_secs(5))
+            .expect("client");
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let auth = serve(vec![ok(br#"{"token":"a"}"#), ok(br#"{"token":"b"}"#)]);
+        let challenge = format!("Bearer realm=\"{}/token\"", auth.base);
+        let server = serve(vec![
+            denied_with(&challenge),
+            denied_with(&challenge),
+            ok(b"{}"),
+        ]);
+
+        let err = rt
+            .block_on(fetch_image_config(
+                &client,
+                &format!("{}/c", server.base),
+                &config_digest(b"{}"),
+                &mut None,
+            ))
+            .map(|_| ())
+            .expect_err("fails");
+
+        assert!(err.contains("HTTP 401"), "{}", err);
+        assert_eq!(auth.requests().len(), 1);
+    }
+
+    #[test]
+    fn an_image_config_of_exactly_the_cap_is_accepted() {
+        use crate::test_http::*;
+        let client = crate::oci::http_client("pr-cli/0.1", std::time::Duration::from_secs(5))
+            .expect("client");
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let mut body = b"{}".to_vec();
+        body.resize(MAX_IMAGE_CONFIG_BYTES, b' ');
+        let server = serve(vec![Step::Chunked { body: body.clone() }]);
+
+        rt.block_on(fetch_image_config(
+            &client,
+            &format!("{}/c", server.base),
+            &config_digest(&body),
+            &mut None,
+        ))
+        .map(|_| ())
+        .expect("at the cap");
+    }
+
+    #[test]
+    fn a_pax_global_header_is_not_a_top_level_file() {
+        let rootfs = extract_with(
+            &[
+                RawEntry::PaxGlobal(b"52 comment=abc\n"),
+                RawEntry::Dir("top/"),
+                RawEntry::File("top/etc/os-release", b"ID=pax\n", 0o644),
+            ],
+            None,
+            "pr-cli-extract-pax",
+        );
+
+        assert_eq!(
+            fs::read(rootfs.join("etc/os-release")).unwrap(),
+            b"ID=pax\n"
+        );
+        let _ = fs::remove_dir_all(rootfs.parent().unwrap());
+    }
+
+    #[test]
+    fn an_archive_of_only_dot_entries_is_not_stripped() {
+        let tmp = unique_temp_dir("pr-cli-extract-dots");
+        fs::create_dir_all(&tmp).expect("mkdir tmp");
+        let archive = tmp.join("rootfs.tar.xz");
+        write_raw_xz_tar(&archive, &[RawEntry::Dir("./")]);
+
+        assert_eq!(detect_strip_components(archive.to_str().unwrap()), Ok(0));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn an_archive_with_one_top_directory_is_stripped_by_one() {
+        let tmp = unique_temp_dir("pr-cli-extract-detect");
+        fs::create_dir_all(&tmp).expect("mkdir tmp");
+        let archive = tmp.join("rootfs.tar.xz");
+        write_raw_xz_tar(
+            &archive,
+            &[RawEntry::PaxGlobal(b"x"), RawEntry::Dir("top/")],
+        );
+
+        assert_eq!(detect_strip_components(archive.to_str().unwrap()), Ok(1));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn an_oversized_manifest_is_refused() {
+        use crate::test_http::*;
+        let mut body = br#"{"schemaVersion":2}"#.to_vec();
+        body.resize(MAX_MANIFEST_BYTES + 1, b' ');
+        let server = serve(vec![ok(&body)]);
+
+        let err = fetch_manifest(&manifest_url(&server.base), quick_retry(1)).expect_err("fails");
+
+        assert!(err.contains("larger than"), "{}", err);
+    }
+
+    #[test]
+    fn a_manifest_of_exactly_the_cap_is_accepted() {
+        use crate::test_http::*;
+        let mut body = br#"{"schemaVersion":2}"#.to_vec();
+        body.resize(MAX_MANIFEST_BYTES, b' ');
+        let server = serve(vec![ok(&body)]);
+
+        fetch_manifest(&manifest_url(&server.base), quick_retry(1)).expect("at the cap");
     }
 
     #[test]
