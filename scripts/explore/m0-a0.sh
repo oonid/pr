@@ -6,7 +6,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 GUEST="$HERE/m0-a0"
 OUT=${1:-}
 if [ -z "$OUT" ]; then
-    echo "usage: scripts/explore/m0-a0.sh <output-dir> [facts|1..8|cleanup ...]" >&2
+    echo "usage: scripts/explore/m0-a0.sh <output-dir> [facts|1..8|f1|f2|f4|app|fetch|cleanup ...]" >&2
     exit 2
 fi
 shift
@@ -152,6 +152,41 @@ run_8() {
     echo "### 8-postgres-a.sh: exit=$?" >>"$OUT/8-serve.txt"
     guest m0-postgres 8-postgres-b.sh
     survivors "after postgres stops" 'postgres|postmaster'
+}
+
+run_f1() {
+    guest m0-nginx f1-nginx-80.sh
+}
+
+run_f2() {
+    put m0-redis f2-redis-a.sh && put m0-redis f2-redis-b.sh || return
+    step "f2-redis-a.sh started (isolated)" true
+    prcli login m0-redis --isolated -- "'sh /root/f2-redis-a.sh'" >>"$OUT/f2-serve.txt" 2>&1 &
+    local serve=$!
+    sleep 4
+    processes "while redis serves" redis
+    wait $serve
+    echo "### f2-redis-a.sh: exit=$?" >>"$OUT/f2-serve.txt"
+    step "f2-redis-b.sh (isolated)" prcli login m0-redis --isolated -- "'sh /root/f2-redis-b.sh'"
+    survivors "after redis stops" redis
+}
+
+run_f4() {
+    guest m0-node f4-node.sh
+}
+
+run_app() {
+    local alias script
+    for alias in m0-nginx m0-node; do
+        for script in app-context.sh f1-nginx-80.sh f4-node.sh app-f1.sh app-f4.sh; do
+            step "put $alias $script" put "$alias" "$script"
+        done
+    done
+}
+
+run_fetch() {
+    step "app-f1.out" as_app cat files/usr/var/lib/pr/containers/m0-nginx/rootfs/root/app-f1.out
+    step "app-f4.out" as_app cat files/usr/var/lib/pr/containers/m0-node/rootfs/root/app-f4.out
 }
 
 run_cleanup() {
