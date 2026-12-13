@@ -47,6 +47,11 @@ android {
             useLegacyPackaging = true
         }
     }
+
+    sourceSets {
+        getByName("test").kotlin.directories.add(file("src/sharedTest/java").path)
+        getByName("androidTest").kotlin.directories.add(file("src/sharedTest/java").path)
+    }
 }
 
 kotlin {
