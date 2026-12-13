@@ -4,8 +4,8 @@ import java.io.File
 
 enum class BindSet(val label: String) {
     NONE("none"),
-    L2S("l2s"),
     DEV("dev"),
+    L2S("l2s"),
     PROC("proc"),
     TMP("tmp"),
     SYS("sys"),
@@ -31,7 +31,7 @@ private fun rowsOf(set: BindSet, rootfs: File): List<String> = when (set) {
     BindSet.PROC -> listOf("/proc", "/proc/self/fd:/dev/fd")
     BindSet.TMP -> listOf("${File(rootfs, "tmp").path}:/dev/shm")
     BindSet.SYS -> listOf("/sys")
-    BindSet.L2S -> File(rootfs, ".l2s").let { if (it.isDirectory) l2sRows(it.path) else emptyList() }
+    BindSet.L2S -> File(rootfs, ".l2s").let { if (it.exists()) l2sRows(it.path) else emptyList() }
 }
 
 private const val USER_0 = "/data/user/0/"
@@ -43,11 +43,11 @@ fun l2sRows(store: String): List<String> {
         store.startsWith(DATA_DATA) -> USER_0 + store.removePrefix(DATA_DATA)
         else -> null
     }
-    return listOfNotNull(store, other?.let { "$store:$it" })
+    return listOfNotNull(store, other?.let { "$it:$store" })
 }
 
 fun bindLabel(spec: LaunchSpec): String =
-    if (spec.extraBinds.isEmpty()) spec.binds.label else spec.binds.label + "+" + spec.extraBinds.joinToString(",")
+    if (spec.extraBinds.isNotEmpty()) spec.binds.label else spec.binds.label + "+" + spec.extraBinds.joinToString(",")
 
 fun bindRows(set: BindSet, rootfs: File): List<String> =
     BindSet.entries.filter { it.ordinal <= set.ordinal }.flatMap { rowsOf(it, rootfs) }
@@ -62,8 +62,8 @@ fun directArgv(spec: LaunchSpec, host: ProotHostPaths): List<String> = buildList
     add("--kill-on-exit")
     add("-L")
     bindRows(spec.binds, spec.rootfs).forEach { add("--bind=$it") }
-    spec.extraBinds.forEach { add("--bind=$it") }
     if (spec.sysvipc) add("--sysvipc")
+    spec.extraBinds.forEach { add("--bind=$it") }
     addAll(spec.argv)
 }
 
