@@ -72,13 +72,15 @@ digest.
 ```
 android/proot-engine/
   build.gradle.kts                      testOptions.targetSdk = 35; sharedTest source set
-  src/androidTest/AndroidManifest.xml   INTERNET permission for the test APK
+  src/androidTest/AndroidManifest.xml   INTERNET and ACCESS_NETWORK_STATE for the test APK
   src/sharedTest/java/id/or/oo/pr/engine/a1/
     DirectLaunch.kt        argv, env and bind sets for proot, built from a launch spec
     ResultLine.kt          one JSON line per run
+    ShellCommand.kt        the shell path's command: cd, export, exec, each word quoted
   src/test/java/id/or/oo/pr/engine/a1/
     DirectLaunchTest.kt    JVM tests for the builder (red first)
     ResultLineTest.kt
+    ShellCommandTest.kt
   src/androidTest/java/id/or/oo/pr/engine/a1/
     A1Harness.kt           prefix, installs through pr-cli, process start, stop, capture
     A1Test.kt              one test method per fixture
@@ -110,11 +112,18 @@ libproot.so --rootfs=<rootfs> --cwd=<cwd> --change-id=0:0 --kernel-release=6.17.
             --link2symlink --kill-on-exit -L [--bind=…]… [--sysvipc] <guest argv…>
 ```
 
-Process environment: the guest env from the image config (the M0 plan's values), plus
+Process environment: the guest env from the image config, every `Env` entry as the config
+has it (configs fetched by digest on 2026-12-13 and hashed to their digests), plus
 `PROOT_NO_SECCOMP=1`, `PROOT_LOADER=<nativeLibraryDir>/libproot-loader.so`,
 `PROOT_TMP_DIR=<cache>` and `PROOT_L2S_DIR=<rootfs>/.l2s` when that directory exists. proot
 passes its own environment to the first tracee, so the guest sees the `PROOT_*` variables;
-each direct run records the guest's environment keys to measure exactly that (§10.1).
+every direct run records the keys it passed, and the exposure run prints the keys the guest
+itself sees, to measure exactly that (§10.1).
+
+**Shell path.** The same argv, cwd and env, as one login command:
+`cd '<cwd>' && export K='v' … && exec '<argv0>' '<argv1>' …`, each word single-quoted
+(`ShellCommand.kt`). pr-cli login prints nothing on stdout when it succeeds, so stdout
+compares directly.
 
 **Bind sets**, tried in this order; a fixture's result names the first set it passed with:
 
@@ -138,9 +147,12 @@ read each marker by its host path, lists `/`, `/data` and `/proc/self/fd`, and r
 (§10.2); what is reachable through them is recorded, not hidden.
 
 **Results.** One JSON line per run in `<files>/a1/results.jsonl`: fixture, path (`shell` or
-`direct`), bind set, argv, cwd, guest env keys, extra options, exit code or signal, stdout
-and stderr (first 4 KiB each), readiness time where a probe applies, duration, and the
-harness's SELinux context and `Seccomp` line. Collected with
+`direct`, or `install` and `remove`), bind set, argv, cwd, env keys, extra options, exit code
+or signal, stdout and stderr (first 4 KiB each), readiness time where a probe applies,
+duration, the harness's SELinux context and `Seccomp` line, and facts (the first line that
+names an error, the stderr tail when stderr was longer, and per test: markers read,
+descriptors, survivors, the stop signal sent). A status of 128+N counts as signal N only when
+the harness sent N. Collected with
 `adb shell run-as id.or.oo.pr.engine.test cat files/a1/results.jsonl`.
 
 ## Runs
@@ -153,14 +165,19 @@ with the argv below. Both use the same image env, cwd and expected result.
 | BusyBox | `/bin/busybox printf %s ok` (`/`) and `/bin/busybox false` | same, through `sh -c` | `ok`, exit 0; exit 1 | must match |
 | Python | `python3 -c 'import json,sqlite3,ssl,sys,os;print(sys.version.split()[0],os.getcwd(),os.environ["LANG"])'` (`/`) and `python3 -c 'raise SystemExit(7)'` | same | `3.13.18 / C.UTF-8`, exit 0; exit 7 | must match |
 | nginx | `/usr/sbin/nginx -g 'daemon off;' -c /etc/nginx/a1.conf` (`/`), config listening on 127.0.0.1:8081, error log in `/var/log/nginx/a1.err` | `/docker-entrypoint.sh nginx …` with the same config | `GET /` from the harness returns the page within 10 s; SIGQUIT from the harness to the master's PID (from its pid file) ends proot with exit 0 within 5 s; no survivors | must match |
-| Redis, entrypoint | `docker-entrypoint.sh redis-server --bind 127.0.0.1 --port 6381` (`/data`) | same | record: A0 saw `setpriv` fail | probe |
-| Redis, direct | `redis-server --bind 127.0.0.1 --port 6381 --save ''` (`/data`) | — | `PING` from the harness answers `PONG`; SIGTERM ends it | probe |
+| Redis, entrypoint | `docker-entrypoint.sh redis-server --bind 127.0.0.1 --port 6381 --pidfile /tmp/a1-redis.pid` (`/data`) | same | record: A0 saw `setpriv` fail | probe |
+| Redis, direct | `redis-server --bind 127.0.0.1 --port 6381 --pidfile /tmp/a1-redis.pid --save ''` (`/data`) | — | `PING` from the harness answers `PONG`; SIGTERM ends it | probe |
 | PostgreSQL | `docker-entrypoint.sh postgres -c listen_addresses=127.0.0.1 -c port=55433`, `POSTGRES_PASSWORD=a1-throwaway`, with and without `--sysvipc` | — | record how far `initdb` and the server get with each | probe |
 | Distroless | `/usr/bin/python3.11 -c 'import sys,os;print(sys.version.split()[0],os.getcwd());print(open("/proc/self/maps").read().count("libc.so"))'` (`/home/nonroot`) | not possible: no shell | prints the version, `/home/nonroot`, and a nonzero libc count (the dynamic loader found glibc); exit 0 | gates no-shell launch |
 | Scratch | `/busybox printf %s ok` and `/busybox false` (`/`) | not possible: no shell | `ok`, exit 0; exit 1 | gates no-shell launch |
 
-The harness checks readiness itself (HTTP from Kotlin, Redis `PING` over a socket), so no
-client program runs inside the guest.
+The harness checks readiness itself (HTTP from Kotlin, Redis `PING` over a socket, a TCP
+connect for PostgreSQL), so no client program runs inside the guest. Services are stopped by
+the signal named above, sent to the PID in their pid file (proot does not change PIDs, so
+the guest's PID is the host's); nginx and Redis write theirs to the guest's `/tmp`,
+PostgreSQL to `$PGDATA/postmaster.pid`, which the harness removes before each PostgreSQL
+attempt. After each service run, any process of the test APK's UID whose command line names
+the service or `libproot` is a survivor: recorded, then killed.
 
 ## Acceptance
 
@@ -180,51 +197,64 @@ client program runs inside the guest.
 
 ### Task 1: shared source set and launch builder, red first
 
-- [ ] Add `src/sharedTest/java` to the `test` and `androidTest` source sets in
+- [x] Add `src/sharedTest/java` to the `test` and `androidTest` source sets in
       `proot-engine/build.gradle.kts`.
-- [ ] Write `DirectLaunchTest` (JVM) first: argv order as above; `--sysvipc` only when
+- [x] Write `DirectLaunchTest` (JVM) first: argv order as above; `--sysvipc` only when
       asked; each bind set adds exactly its rows; `PROOT_L2S_DIR` only when `.l2s` exists;
       the env holds the guest env plus the four `PROOT_*` values and nothing from the host.
       See it fail.
-- [ ] Write `DirectLaunch` until it passes.
-- [ ] Same for `ResultLineTest` and `ResultLine`: JSON escaping, output capped at 4 KiB,
+- [x] Write `DirectLaunch` until it passes.
+- [x] Same for `ResultLineTest` and `ResultLine`: JSON escaping, output capped at 4 KiB,
       signal against exit code.
-- [ ] Manual mutation check (AGENTS.md): flip the bind-set order and an env filter, and see
+- [x] Manual mutation check (AGENTS.md): flip the bind-set order and an env filter, and see
       a test fail.
+
+Done 2026-12-13, in CI only (this box has no JDK). Red: run 49091121369, 15 of the 16
+DirectLaunch and ResultLine tests fail with `NotImplementedError` against stubs (the
+bind-set order test passes against the stub's enum); run 49091480538, the 3 ShellCommand
+tests fail the same way. Green: run 49092009422. Mutation check: eight mutants in one
+throwaway PR (#77, closed unmerged), run 49093041352, 11 tests fail and each mutant fails at
+least one test no other mutant fails: `dev` and `proc` swapped; `--sysvipc` inverted;
+the guest env put over proot's values; `.l2s` taken when it is a file; any status over 128
+taken as the sent signal; the cap at `>=`; the single quote escaped as `\'`; `export` with an
+empty env.
 
 ### Task 2: test APK settings
 
-- [ ] `testOptions.targetSdk = 35` in `proot-engine/build.gradle.kts`.
-- [ ] `src/androidTest/AndroidManifest.xml` with `android.permission.INTERNET`.
-- [ ] CI's `:proot-engine:assembleDebugAndroidTest` builds it; the device request checks the
+- [x] `testOptions.targetSdk = 35` in `proot-engine/build.gradle.kts`.
+- [x] `src/androidTest/AndroidManifest.xml` with `android.permission.INTERNET`.
+- [x] CI's `:proot-engine:assembleDebugAndroidTest` builds it; the device request checks the
       target SDK with `aapt2 dump badging`.
 
 ### Task 3: harness runtime
 
-- [ ] `A1Harness`: prefix directories, pr-cli environment, install by digest (skipped when
+- [x] `A1Harness`: prefix directories, pr-cli environment, install by digest (skipped when
       `inspect-install` reports `ready` with the expected `manifest_digest`), process start
       with output files, stop by signal, timeouts, context capture, result lines.
-- [ ] Marker files and the exposure check.
-- [ ] Scratch root built from `a1-busybox`, its SHA-256 checked.
-- [ ] nginx's `/etc/nginx/a1.conf` written into `a1-nginx`'s rootfs by the harness (one
+- [x] Marker files and the exposure check.
+- [x] Scratch root built from `a1-busybox`, its SHA-256 checked.
+- [x] nginx's `/etc/nginx/a1.conf` written into `a1-nginx`'s rootfs by the harness (one
       worker, `127.0.0.1:8081`, pid and error log in files).
 
 ### Task 4: fixture tests
 
-- [ ] `A1Test` methods: `exposure`, `busybox`, `python`, `nginx`, `redis`, `postgres`,
+- [x] `A1Test` methods: `exposure`, `busybox`, `python`, `nginx`, `redis`, `postgres`,
       `distroless`, `scratch`. Each records results and only fails on harness errors (a
       fixture failing is a result), except the gate assertions for BusyBox, Python, nginx,
       distroless and scratch, which fail the test so the request shows them at once.
 
 ### Task 5: CI, then the device request
 
-- [ ] Push; CI must pass (`:proot-engine:testDebugUnitTest`, `:proot-engine:assembleDebugAndroidTest`).
+- [x] Push; CI must pass (`:proot-engine:testDebugUnitTest`, `:proot-engine:assembleDebugAndroidTest`).
 - [ ] Write the device request: build `./gradlew :proot-engine:assembleDebugAndroidTest`,
       install `proot-engine/build/outputs/apk/androidTest/debug/proot-engine-debug-androidTest.apk`,
       check the target SDK, run
       `adb shell am instrument -w -r -e class id.or.oo.pr.engine.a1.A1Test id.or.oo.pr.engine.test/androidx.test.runner.AndroidJUnitRunner`
       (or one method at a time), and collect `results.jsonl`. About 220 MB of downloads into
       the test APK's own data, which `adb uninstall id.or.oo.pr.engine.test` removes.
+      The steps are scripted in `scripts/explore/a1.sh` (facts, badging, install, one
+      instrument call per method in the order exposure, busybox, scratch, python,
+      distroless, nginx, redis, postgres, then collect and processes).
 - [ ] Fill in Results below and the report's Progress row.
 
 ## Not verifiable in this box
