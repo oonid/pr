@@ -60,8 +60,8 @@ Today `install.rs` parses only `os`, `architecture` and `variant` from the confi
 checking its digest. M2 needs the launch defaults.
 
 **Proposal.** Write the verified config bytes, unchanged, to `containers/<alias>/config.json`
-during an OCI install, in the same commit step as `manifest.json`, and record the config
-descriptor (`digest`, `size`, `mediaType`) in the provenance block. Launch parses the file each
+during an OCI install, before `manifest.json` (the install record), and record its digest as
+`provenance.config_digest`; the file's size is its own, and launch needs no media type. Launch parses the file each
 time; no parsed copy is stored.
 
 - The bytes are the ones whose digest was checked, so the defaults are as verified as the
