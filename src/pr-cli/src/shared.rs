@@ -306,6 +306,10 @@ pub fn get_oci_container_manifest_path(name: &str) -> String {
     get_oci_container_manifest_path_for_prefix(&get_prefix(), name)
 }
 
+pub fn get_oci_container_config_path(name: &str) -> String {
+    format!("{}/config.json", get_oci_container_dir(name))
+}
+
 pub fn is_valid_container_name(name: &str) -> bool {
     name.chars()
         .next()
