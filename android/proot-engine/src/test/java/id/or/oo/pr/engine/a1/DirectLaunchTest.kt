@@ -120,6 +120,9 @@ class DirectLaunchTest {
     fun theL2sSetBindsTheContainersOwnStoreAtItsHostPathWhenItExists() {
         val rootfs = dir.newFolder("rootfs")
         assertEquals(emptyList<String>(), bindRows(BindSet.L2S, rootfs))
+        File(rootfs, ".l2s").writeText("")
+        assertEquals(emptyList<String>(), bindRows(BindSet.L2S, rootfs))
+        File(rootfs, ".l2s").delete()
         File(rootfs, ".l2s").mkdir()
         assertEquals(listOf(File(rootfs, ".l2s").path), bindRows(BindSet.L2S, rootfs))
         assertEquals(listOf(File(rootfs, ".l2s").path, "/dev/null"), bindRows(BindSet.DEV, rootfs).take(2))
