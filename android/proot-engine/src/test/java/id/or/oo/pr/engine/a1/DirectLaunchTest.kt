@@ -61,6 +61,7 @@ class DirectLaunchTest {
     fun eachBindSetAddsExactlyItsRowsToTheOnesBefore() {
         val r = File("/r")
         assertEquals(emptyList<String>(), bindRows(BindSet.NONE, r))
+        assertEquals(emptyList<String>(), bindRows(BindSet.L2S, r))
         assertEquals(
             listOf("/dev/null", "/dev/zero", "/dev/urandom", "/dev/urandom:/dev/random"),
             bindRows(BindSet.DEV, r),
@@ -72,7 +73,7 @@ class DirectLaunchTest {
 
     @Test
     fun bindSetsAreTriedSmallestFirst() {
-        assertEquals(listOf("none", "dev", "proc", "tmp", "sys"), BindSet.entries.map { it.label })
+        assertEquals(listOf("none", "l2s", "dev", "proc", "tmp", "sys"), BindSet.entries.map { it.label })
     }
 
     @Test
@@ -113,5 +114,40 @@ class DirectLaunchTest {
         val rootfs = dir.newFolder("rootfs")
         val env = directEnv(spec(rootfs).copy(env = emptyMap()), host)
         assertEquals(setOf("PROOT_NO_SECCOMP", "PROOT_LOADER", "PROOT_TMP_DIR"), env.keys)
+    }
+
+    @Test
+    fun theL2sSetBindsTheContainersOwnStoreAtItsHostPathWhenItExists() {
+        val rootfs = dir.newFolder("rootfs")
+        assertEquals(emptyList<String>(), bindRows(BindSet.L2S, rootfs))
+        File(rootfs, ".l2s").mkdir()
+        assertEquals(listOf(File(rootfs, ".l2s").path), bindRows(BindSet.L2S, rootfs))
+        assertEquals(listOf(File(rootfs, ".l2s").path, "/dev/null"), bindRows(BindSet.DEV, rootfs).take(2))
+    }
+
+    @Test
+    fun theStoreIsAlsoBoundUnderTheOtherAppDataSpelling() {
+        assertEquals(
+            listOf("/data/user/0/p/files/c/rootfs/.l2s", "/data/user/0/p/files/c/rootfs/.l2s:/data/data/p/files/c/rootfs/.l2s"),
+            l2sRows("/data/user/0/p/files/c/rootfs/.l2s"),
+        )
+        assertEquals(
+            listOf("/data/data/p/files/c/rootfs/.l2s", "/data/data/p/files/c/rootfs/.l2s:/data/user/0/p/files/c/rootfs/.l2s"),
+            l2sRows("/data/data/p/files/c/rootfs/.l2s"),
+        )
+        assertEquals(listOf("/data/user/10/p/.l2s"), l2sRows("/data/user/10/p/.l2s"))
+        assertEquals(listOf("/tmp/r/.l2s"), l2sRows("/tmp/r/.l2s"))
+    }
+
+    @Test
+    fun extraBindsFollowTheSetsRowsAndPrecedeSysvipc() {
+        val argv = directArgv(spec(File("/r"), BindSet.NONE, sysvipc = true).copy(extraBinds = listOf("/dev", "/proc/self/fd:/dev/fd")), host)
+        assertEquals(listOf("--bind=/dev", "--bind=/proc/self/fd:/dev/fd", "--sysvipc", "/bin/busybox"), argv.subList(8, 12))
+    }
+
+    @Test
+    fun theBindLabelNamesTheSetAndAnyExtraBinds() {
+        assertEquals("proc", bindLabel(spec(File("/r"), BindSet.PROC)))
+        assertEquals("none+/dev,/proc", bindLabel(spec(File("/r")).copy(extraBinds = listOf("/dev", "/proc"))))
     }
 }
