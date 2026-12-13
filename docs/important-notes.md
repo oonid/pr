@@ -273,6 +273,26 @@ only that. proot resolves a symlink's absolute target as a guest path, so under 
 L2S link made by the app (gcc, cc, ...) failed `execve` with ENOENT while `stat` still worked.
 `build_proot_args()` now also binds the other path of the app directory (`app_dir_alias()`).
 
+A second failure had the same root (issue #78). When proot starts a program that is an L2S
+link, its link2symlink hook replaces the resolved host path with the link's raw target, and
+`detranslate_path` then has to find that path under proot's root or a binding. Both are
+`realpath`ed in the process that starts proot, and the result depends on that process:
+in the app's own process `/data/user/0` resolves to `/data/data` (the A1 harness read
+`filesDir.canonicalFile` as `/data/data/<pkg>/files`), while under `adb shell run-as` both
+are separate real directories and each spelling stays as it is. So a link works as the
+first program of a login only when its target starts with the `realpath` of the rootfs in
+the context that logs in. In the app, targets spelled `/data/user/0/<pkg>/…` never did:
+proot exited with only `fatal error: see 'proot --help'`, isolated or not, whatever was
+bound. The busybox image, where every program and `/bin/sh` is a hard link, could not log
+in from the app. `get_prefix()` now canonicalises `APP_PREFIX` (kept as given when it does
+not exist), so pr-cli launched by the app builds the rootfs, `PROOT_L2S_DIR` and every link
+it writes from `/data/data/<pkg>/…`, the spelling proot's root has there. Under run-as the
+canonicalisation changes nothing, and a container still has to be logged into with the
+spelling it was installed with (an isolated login with the other spelling fails; ordinary
+logins bind both). Containers installed by the app before keep their `/data/user/0`
+targets: hard-linked programs in them still run when a shell or another program starts
+them, but not as the first program of a login; reinstalling the container rewrites them.
+
 ### The link2symlink store
 
 The store, as it works now (`link2symlink.c`; pr-cli's install-time code in `oci.rs`
