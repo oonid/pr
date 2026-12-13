@@ -271,8 +271,12 @@ empty env.
 - [x] The shell path takes the same `l2s` rows through `login --custom-bind` when the direct
       run passed with `l2s` or a larger set.
 - [x] `privdrop` method and PostgreSQL's attempts with login's binds (Runs table).
-- [ ] Device request 008: rerun every method, collect results.
-- [ ] Fill in the 008 results.
+- [x] Device request 008: rerun every method, collect results.
+- [x] Fill in the 008 results.
+- [x] `hardlinks` method: link targets, a non-isolated login, BusyBox installed again under
+      the canonical spelling (`a1-busybox-canon`) with the exposure check and the shell/direct
+      match on it.
+- [ ] Device request 009: `hardlinks`, then fill in its results.
 
 ## Not verifiable in this box
 
@@ -306,7 +310,8 @@ BusyBox 3.2 s, Python 6.4 s, nginx 10.0 s, Redis 8.8 s, PostgreSQL 13.3 s, distr
 | Redis, direct | `none`, `dev`: exit 1, `Failed to test the kernel for a bug…` (Redis reads `/proc`); `proc`: `PONG` after 209 ms, SIGTERM, exit 0, no survivors | — | probe: runs with `proc` |
 | PostgreSQL | `none`, `dev`: `gosu`: `stat /proc/self/exe: no such file or directory`; `proc` and up: initdb starts, then `could not open file "/dev/fd/63" for reading`; the same with `--sysvipc`, which is never reached | — | probe |
 
-**BusyBox: hard links under isolation.** The BusyBox image's programs are hard links (every
+**BusyBox: hard links under isolation.** (Corrected by 008, below: the bind is not the cause;
+the path spelling is.) The BusyBox image's programs are hard links (every
 applet links to one binary). pr-cli installs a hard link in the link2symlink layout: the
 name is a symlink to `<rootfs>/.l2s/.l2s.<name>NNNN`, an **absolute host path**, spelled with
 the prefix it was given (`/data/user/0/<pkg>/…`, the app's `filesDir`). proot reads an
@@ -350,3 +355,41 @@ same EPERM as Redis's `setpriv`.
 
 **Not answered yet:** exposure (markers, descriptors, `/proc/1/root`, the guest's own env
 keys) and BusyBox's shell/direct match, both blocked by the hard-link failure.
+
+### Request 008 (2026-12-13)
+
+Commit `b19c5ca`, same phone, app context in every line. Fixtures reused (every install
+`skipped`); 67 result lines; all nine methods in 21 s; no process left. Python, nginx,
+scratch and distroless repeat 007's results.
+
+| Probe | Result |
+|-------|--------|
+| BusyBox, exposure with `l2s` | **Still fail** on every set, `l2s` included, with the same bare "fatal error". The bind is not the cause (below) |
+| Privilege drop, Python | Under `none` and `proc`: `setgroups([])`, `setresgid(999,999,999)` and `setresuid(999,999,999)` all succeed; `getres*id` then reads 999. Fake root answers every call |
+| Privilege drop, `setpriv` | `--clear-groups id`: exit 0, but `id` still lists the host's supplementary groups (`aid_inet` and the app's): fake root accepts `setgroups` and `getgroups` reports the real ones. `--reuid=999 id`: uid 999, exit 0. `--regid=999` alone is refused by setpriv itself (needs a groups option). `--reuid=999 --regid=999 --clear-groups`: `setresgid failed: Operation not permitted`, as in Redis's entrypoint |
+| PostgreSQL, login's binds | initdb now reads `/dev/fd/63`, `gosu` drops to `postgres`, and the bootstrap reaches `shmget(…, 56, 03600)`: without `--sysvipc` ENOSYS (as in A0), with `--sysvipc` **ENOSPC** ("No space left on device"): proot now handles the call but refuses the segment |
+
+**Redis's EPERM explained.** util-linux `setpriv` sets `PR_SET_KEEPCAPS`, then the user IDs,
+then the group IDs, relying on the capabilities it kept. Fake root has no capability model:
+`fake_id0` allows `setresgid` only while the fake effective UID is 0 (its `HAS_CAP(SETUID)`
+is commented out), and by then it is 999. Python's order (groups, then GID, then UID) and
+`gosu`'s pass for the same reason. Under run-as (006) setpriv stopped earlier, at
+`PR_SET_KEEPCAPS` ("keep process capabilities failed"); in the app that call succeeds. An
+engine that runs entrypoints unchanged needs fake root to track kept capabilities, or a
+setpriv-style drop fails; that is a proot change (NEEDS RESEARCH for M2).
+
+**`/dev/fd`.** The difference between the `proc` set, where initdb cannot open
+`/dev/fd/63`, and login's binds, where it can, is the whole `/dev` bind; the
+`/proc/self/fd:/dev/fd` row is in both. Which part of `/dev` makes it work is not isolated.
+
+**BusyBox: the cause is the path spelling, not the bind.** In proot's source: when a path
+resolves to a link2symlink name, the link2symlink hook replaces the resolved host path with
+the link's raw target (`readlink` twice). pr-cli wrote those targets with the prefix it was
+given, `/data/user/0/<pkg>/…`. proot's root and every binding's host path are canonical
+(`realpath`), `/data/data/<pkg>/…`. At start-up proot turns the program's host path back
+into a guest path (`detranslate_path`), finds it under neither, and fails with `-EPERM` and
+no message. A bind cannot help, because bindings are matched by their canonical host path.
+This also explains why A0 passed: under run-as pr-cli used the default prefix, spelled
+`/data/data/…`. The `hardlinks` method checks this by installing the same image with the
+canonical spelling. If confirmed, the app on `main` is affected for any login whose first
+program is a hard link, not only `--isolated` ones; issue #78 is updated accordingly.
