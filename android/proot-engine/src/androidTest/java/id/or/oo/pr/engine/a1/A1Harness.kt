@@ -191,7 +191,7 @@ class A1Harness(context: Context) {
 
     private fun recordDirect(fixture: String, spec: LaunchSpec, exec: Exec) {
         val options = if (spec.sysvipc) listOf("--sysvipc") else emptyList()
-        record(fixture, "direct", spec.binds.label, spec.argv, spec.cwd, directEnv(spec, proot).keys, options, exec)
+        record(fixture, "direct", bindLabel(spec), spec.argv, spec.cwd, directEnv(spec, proot).keys, options, exec)
     }
 
     fun smallestDirect(fixture: String, spec: LaunchSpec, timeoutMs: Long, passes: (Exec) -> Boolean): Pair<BindSet, Exec>? {
@@ -202,11 +202,21 @@ class A1Harness(context: Context) {
         return null
     }
 
-    fun shell(fixture: String, alias: String, argv: List<String>, cwd: String, env: Map<String, String>, timeoutMs: Long): Exec {
+    fun shell(
+        fixture: String,
+        alias: String,
+        argv: List<String>,
+        cwd: String,
+        env: Map<String, String>,
+        timeoutMs: Long,
+        binds: List<String> = emptyList(),
+    ): Exec {
         val command = shellCommand(argv, cwd, env)
-        val exec = run(prCli("login", alias, "--isolated", "--", command), prCliEnv(), timeoutMs)
+        val login = prCli("login", alias, "--isolated") + binds.flatMap { listOf("--custom-bind", it) } + listOf("--", command)
+        val exec = run(login, prCliEnv(), timeoutMs)
         val withCommand = Exec(exec.outcome, exec.stdout, exec.stderr, exec.durationMs, facts = mapOf("command" to command))
-        record(fixture, "shell", "login-isolated", argv, cwd, env.keys, emptyList(), withCommand)
+        val label = if (binds.isEmpty()) "login-isolated" else "login-isolated+" + binds.joinToString(",")
+        record(fixture, "shell", label, argv, cwd, env.keys, emptyList(), withCommand)
         return exec
     }
 
