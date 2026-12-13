@@ -6,7 +6,7 @@ RUNNER=$PKG/androidx.test.runner.AndroidJUnitRunner
 CLASS=id.or.oo.pr.engine.a1.A1Test
 HERE=$(cd "$(dirname "$0")/../.." && pwd)
 APK="$HERE/android/proot-engine/build/outputs/apk/androidTest/debug/proot-engine-debug-androidTest.apk"
-METHODS="exposure busybox scratch python distroless nginx redis postgres"
+METHODS="exposure busybox scratch python distroless nginx redis postgres privdrop"
 OUT=${1:-}
 if [ -z "$OUT" ]; then
     echo "usage: scripts/explore/a1.sh <output-dir> [facts|badging|install|<method>|collect|processes|uninstall ...]" >&2

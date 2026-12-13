@@ -122,7 +122,52 @@ class A1Test {
                 if (exec.readyMs != null) break
             }
         }
+        File(rootfs, "tmp").mkdirs()
+        val loginBinds = listOf(
+            "/dev", "/proc", "/sys", "/proc/self/fd:/dev/fd", "/dev/urandom:/dev/random",
+            "${File(rootfs, "tmp").path}:/dev/shm",
+        )
+        for (sysvipc in listOf(false, true)) {
+            val spec = LaunchSpec(rootfs, argv, "/", env, BindSet.L2S, sysvipc, loginBinds)
+            harness.serveDirect("postgres", spec, probe) { pgdata.deleteRecursively() }
+        }
         pgdata.deleteRecursively()
+    }
+
+    @Test
+    fun privdrop() {
+        harness.install(PYTHON)
+        val script = listOf(
+            "import os",
+            "def t(name, call):",
+            "    try:",
+            "        print(name, call())",
+            "    except OSError as e:",
+            "        print(name, 'errno', e.errno, e.strerror)",
+            "t('getresuid', os.getresuid)",
+            "t('getresgid', os.getresgid)",
+            "t('setgroups', lambda: os.setgroups([]))",
+            "t('setresgid', lambda: os.setresgid(999, 999, 999))",
+            "t('getresgid', os.getresgid)",
+            "t('setresuid', lambda: os.setresuid(999, 999, 999))",
+            "t('getresuid', os.getresuid)",
+        ).joinToString("\n")
+        val python = harness.rootfs(PYTHON.alias)
+        for (set in listOf(BindSet.NONE, BindSet.PROC)) {
+            harness.direct("privdrop-python", LaunchSpec(python, listOf("python3", "-c", script), "/", PYTHON.env, set), 60_000)
+        }
+        harness.install(REDIS)
+        val redis = harness.rootfs(REDIS.alias)
+        val variants = listOf(
+            listOf("--clear-groups"),
+            listOf("--regid=999"),
+            listOf("--reuid=999"),
+            listOf("--reuid=999", "--regid=999", "--clear-groups"),
+        )
+        for (options in variants) {
+            val argv = listOf("setpriv") + options + listOf("id")
+            harness.direct("privdrop-setpriv", LaunchSpec(redis, argv, "/data", REDIS.env, BindSet.PROC), 60_000)
+        }
     }
 
     @Test
@@ -166,8 +211,9 @@ class A1Test {
             it.outcome == Outcome.Exited(0) && it.stdout == okStdout
         }
         val directFail = direct?.let { harness.direct(name, spec.copy(argv = failArgv, binds = it.first), 120_000) }
-        val shell = harness.shell(name, fixture.alias, okArgv, fixture.cwd, fixture.env, 120_000)
-        val shellFail = harness.shell(name, fixture.alias, failArgv, fixture.cwd, fixture.env, 120_000)
+        val shellBinds = if (direct != null && direct.first >= BindSet.L2S) bindRows(BindSet.L2S, rootfs) else emptyList()
+        val shell = harness.shell(name, fixture.alias, okArgv, fixture.cwd, fixture.env, 120_000, shellBinds)
+        val shellFail = harness.shell(name, fixture.alias, failArgv, fixture.cwd, fixture.env, 120_000, shellBinds)
         assertNotNull("$name did not pass directly with any bind set; see ${harness.results.path}", direct)
         assertEquals(Outcome.Exited(failCode), directFail!!.outcome)
         assertEquals(Outcome.Exited(0), shell.outcome)
