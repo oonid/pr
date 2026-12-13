@@ -410,7 +410,8 @@ no process left.
 **The spelling explanation holds.** The same image with link targets spelled like proot's
 canonical root runs on both paths with no binds; with the app's spelling it fails on every
 path, isolated or not. Issue #78 is updated: on `main`, any login whose first program is a
-hard link fails in the app, because the app passes `APP_PREFIX` as `/data/user/0/…`. The
+hard link fails in the app, because the app passes `APP_PREFIX` as `/data/user/0/…` (fixed
+on `main` by PR #81; see § #78 fixed on `main`). The
 `l2s` bind set turned out unnecessary; it stays in the harness as a recorded attempt.
 
 **Exposure**, BusyBox direct under each set (markers in the test APK's files, cache and
@@ -449,10 +450,31 @@ What M2's design takes from A1:
 1. A direct launch (explicit argv, cwd, env) works, and needs no shell.
 2. Binds are per workload, starting from none: `/proc` for programs that read it (Redis,
    `gosu`), the whole `/dev` for `/dev/fd` users; the rest stays unbound.
-3. Link targets must use the canonical app-data path (or pr-cli must canonicalise
-   `APP_PREFIX`); this is a `main` bug, #78.
+3. Link targets must use the path proot resolves the rootfs to. This was a `main` bug,
+   #78, fixed there by PR #81 (§ #78 fixed on `main`): pr-cli canonicalises `APP_PREFIX`.
+   M2's launcher must spell every path it hands proot the same way.
 4. Strip or rename proot's variables before the guest sees them, and expect host paths in
    `/proc/self/fd` and the real UID in `/proc/self/status`.
 5. Entrypoints that drop privileges the setpriv way need capability tracking in fake root,
    and PostgreSQL needs working SysV shared memory (`--sysvipc` gives ENOSPC): both proot
    work, NEEDS RESEARCH before M2 promises them.
+
+## #78 fixed on `main` (requests 010–011)
+
+PR #81 (`7834f7d`, `27609cf`, `863c117` on `main`, 2026-12-13) makes pr-cli's `get_prefix()`
+canonicalise `APP_PREFIX`, so the rootfs, `PROOT_L2S_DIR` and every L2S link it writes use
+the spelling proot resolves to.
+
+- **Request 010** checked through `adb shell run-as` and saw no change: in that context
+  `/data/data` and `/data/user/0` are two real directories, and canonicalising keeps each
+  as it is. It did confirm the rule: a login whose first program is a hard link works when
+  the rootfs spelling at login matches the links' spelling (ordinary logins bind both
+  spellings; isolated ones do not).
+- **Request 011** checked in the app, where `/data/user/0` resolves to `/data/data`:
+  BusyBox installed from the app gets `/data/data/…` targets and its terminal opens; a
+  container installed before the fix (`/data/user/0` targets) still fails with the bare
+  "fatal error". The app's Test: 91/91 on Alpine and on Ubuntu 26.04, as before.
+- Containers installed before the fix are not repaired; reinstalling one rewrites its links.
+
+The trunk gets the fix when `main` is next merged into it. Until then the harness's
+`canonical` mode stands in for it.
