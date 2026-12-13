@@ -137,6 +137,8 @@ impl InstallDescriptor {
 pub struct OciInstallProvenance {
     pub manifest_digest: String,
     pub index_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_digest: Option<String>,
     pub os: Option<String>,
     pub variant: Option<String>,
 }
@@ -291,5 +293,28 @@ mod tests {
         assert!(loaded.provenance.is_none());
 
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_provenance_record_without_a_config_digest_still_loads() {
+        let record = serde_json::json!({
+            "install_name": "box",
+            "source_kind": "oci-image",
+            "original_source_reference": "box:latest",
+            "normalized_source_reference": "registry-1.docker.io/library/box:latest",
+            "selected_architecture": "arm64",
+            "created_at": 1,
+            "provenance": {
+                "manifest_digest": "sha256:aa",
+                "index_digest": null,
+                "os": "linux",
+                "variant": "v8"
+            }
+        });
+        let loaded: OciInstallMetadata =
+            serde_json::from_value(record).expect("record from before config.json");
+        let provenance = loaded.provenance.expect("provenance");
+        assert_eq!(provenance.manifest_digest, "sha256:aa");
+        assert_eq!(provenance.config_digest, None);
     }
 }

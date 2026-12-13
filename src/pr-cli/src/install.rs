@@ -23,11 +23,11 @@ use crate::oci::{
 use crate::plugin::{load_plugins, DistroPlugin};
 use crate::shared::{
     build_proot_args, build_proot_child_env, build_proot_runtime_env, get_download_cache_dir,
-    get_installed_rootfs_dir, get_native_proot, get_oci_container_dir,
-    get_oci_container_manifest_path, get_oci_container_rootfs_dir, get_oci_containers_dir,
-    get_plugins_dir, is_valid_container_name, msg_error, msg_status, network_dns_servers,
-    read_rootfs_file, resolv_conf_contents, resolve_installed_rootfs, write_rootfs_file,
-    DEFAULT_FAKE_KERNEL_RELEASE, DEFAULT_FAKE_KERNEL_VERSION,
+    get_installed_rootfs_dir, get_native_proot, get_oci_container_config_path,
+    get_oci_container_dir, get_oci_container_manifest_path, get_oci_container_rootfs_dir,
+    get_oci_containers_dir, get_plugins_dir, is_valid_container_name, msg_error, msg_status,
+    network_dns_servers, read_rootfs_file, resolv_conf_contents, resolve_installed_rootfs,
+    write_rootfs_file, DEFAULT_FAKE_KERNEL_RELEASE, DEFAULT_FAKE_KERNEL_VERSION,
 };
 use crate::source_parse::{InstallSourceInput, InstallSourceInputKind};
 
@@ -145,6 +145,7 @@ struct FetchedOciManifest {
 struct ResolvedOciManifest {
     manifest: OciManifest,
     config: ImageConfig,
+    config_bytes: Vec<u8>,
     bearer_token: Option<String>,
     provenance: OciInstallProvenance,
 }
@@ -466,12 +467,33 @@ async fn fetch_manifest_json(
     ))
 }
 
+#[cfg(test)]
 async fn fetch_image_config(
     client: &reqwest::Client,
     url: &str,
     digest: &str,
     token: &mut Option<String>,
 ) -> Result<ImageConfig, String> {
+    let bytes = fetch_image_config_bytes(client, url, digest, token).await?;
+    decode_image_config(&bytes, url)
+}
+
+fn decode_image_config(bytes: &[u8], url: &str) -> Result<ImageConfig, String> {
+    serde_json::from_slice(bytes).map_err(|e| {
+        format!(
+            "decode OCI image config {}: {}",
+            crate::oci::redact_url(url),
+            e
+        )
+    })
+}
+
+async fn fetch_image_config_bytes(
+    client: &reqwest::Client,
+    url: &str,
+    digest: &str,
+    token: &mut Option<String>,
+) -> Result<Vec<u8>, String> {
     let shown = crate::oci::redact_url(url);
     let too_large = || {
         format!(
@@ -527,8 +549,7 @@ async fn fetch_image_config(
                 shown, digest
             ));
         }
-        return serde_json::from_slice(&bytes)
-            .map_err(|e| format!("decode OCI image config {}: {}", shown, e));
+        return Ok(bytes);
     }
 }
 
@@ -644,8 +665,10 @@ async fn resolve_oci_manifest(
         ));
     }
     let config_url = blob_url(&oci_ref.registry_base, &oci_ref.repository, &config.digest);
-    let image_config =
-        fetch_image_config(&client, &config_url, &config.digest, &mut selected_token).await?;
+    let config_bytes =
+        fetch_image_config_bytes(&client, &config_url, &config.digest, &mut selected_token).await?;
+    let image_config = decode_image_config(&config_bytes, &config_url)?;
+    let config_digest = config.digest.clone();
 
     let os = if image_config.os.is_empty() {
         platform
@@ -681,10 +704,12 @@ async fn resolve_oci_manifest(
             annotations: std::collections::BTreeMap::new(),
         },
         config: image_config,
+        config_bytes,
         bearer_token: selected_token,
         provenance: OciInstallProvenance {
             manifest_digest,
             index_digest,
+            config_digest: Some(config_digest),
             os,
             variant,
         },
@@ -938,6 +963,11 @@ fn populate_oci_container(
         selected_architecture,
         created_at,
     );
+    fs::write(
+        get_oci_container_config_path(install_name),
+        &resolved_manifest.config_bytes,
+    )
+    .map_err(|e| format!("write OCI image config: {}", e))?;
     metadata.provenance = Some(resolved_manifest.provenance);
     write_oci_install_metadata(Path::new(&metadata_path), &metadata)
 }
@@ -3051,6 +3081,7 @@ mod tests {
             serde_json::json!({
             "manifest_digest": first_digest,
                 "index_digest": null,
+                "config_digest": digest_of(first_config),
                 "os": "linux",
                 "variant": "v8",
             })
@@ -3060,9 +3091,51 @@ mod tests {
             serde_json::json!({
                 "manifest_digest": second_digest,
                 "index_digest": index_digest,
+                "config_digest": digest_of(ARM64_CONFIG),
                 "os": "linux",
                 "variant": "v8",
             })
+        );
+    }
+
+    #[test]
+    fn an_oci_install_keeps_the_verified_image_config_bytes() {
+        use crate::test_http::*;
+
+        let (layer, layer_digest) = gzip_layer("etc/os-release", b"ID=box\n");
+        let config: &[u8] = br#"{"os":"linux",  "architecture":"arm64",
+ "config":{"Entrypoint":["/bin/busybox"],"Cmd":["sh"],"Env":["PATH=/bin"],"WorkingDir":"/srv","User":"0"}}"#;
+        let manifest = image_manifest(&digest_of(config), &layer_digest);
+        let server = serve(vec![ok(&manifest), ok(config), ok(&layer)]);
+        let resolved = ResolvedOciReference {
+            registry_base: server.base.clone(),
+            repository: "library/box".to_string(),
+            reference: "latest".to_string(),
+            digest_reference: false,
+        };
+        let guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let base = unique_temp_dir("oci-config-kept");
+        std::env::set_var("APP_PREFIX", base.join("usr"));
+        std::env::set_var("DISTRO_ARCH", "aarch64");
+
+        let result = install_oci_container("kept", || {
+            populate_oci_container("box:latest", &resolved, "kept")
+        });
+        let kept = fs::read(get_oci_container_config_path("kept"));
+        let record = fs::read(get_oci_container_manifest_path("kept"));
+
+        std::env::remove_var("APP_PREFIX");
+        std::env::remove_var("DISTRO_ARCH");
+        drop(guard);
+        let _ = fs::remove_dir_all(base);
+
+        result.expect("install");
+        assert_eq!(kept.expect("config.json"), config);
+        let record: serde_json::Value =
+            serde_json::from_slice(&record.expect("record")).expect("metadata JSON");
+        assert_eq!(
+            record["provenance"]["config_digest"],
+            serde_json::json!(digest_of(config))
         );
     }
 

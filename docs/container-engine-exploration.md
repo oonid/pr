@@ -56,18 +56,24 @@ in `containers/<alias>/manifest.json` (`OciInstallProvenance`, `install_model.rs
 - `manifest_digest`: the selected platform manifest, computed from the bytes received and
   checked against the pin when the reference is pinned;
 - `index_digest`: the top-level index, when the reference resolved through one;
-- `os` and `variant`: from the image config, falling back to the selected index entry.
+- `os` and `variant`: from the image config, falling back to the selected index entry;
+- `config_digest`: the image config blob, whose bytes were checked against it (since M2's
+  first step; absent in older records).
+
+The config bytes themselves are kept unchanged beside the record, in
+`containers/<alias>/config.json`, written before the record. `inspect-install --json` reports
+`config_digest` inside `provenance`. Containers installed before have no `config.json`.
 
 Records written before this change have no `provenance` field and read as unknown. The
 record survives a tag move and `clear-cache` (`oci_provenance_survives_tag_change_and_cache_clear`).
 This settles part of §8.2 (pr owns installed/partial/busy inspection and records the verified
 digest and platform) and of the `inspect` gap in §5, for install state only.
 
-**Still open for M1** against the §8.7 decision: the config descriptor and its digest, the
-ordered layer descriptors and sizes, media types, the requested platform, the raw index,
-manifest and config bytes, and the image defaults a launch needs (`Entrypoint`, `Cmd`, `Env`,
-`WorkingDir`, `User`, `StopSignal`, `ExposedPorts`). The installer parses only `os`,
-`architecture` and `variant` from the config. Schema version 1 was settled before the M0
+**Still open for M1** against the §8.7 decision: the ordered layer descriptors and sizes, media
+types, the requested platform, and the raw index and manifest bytes. The image defaults a launch
+needs (`Entrypoint`, `Cmd`, `Env`, `WorkingDir`, `User`, `StopSignal`, `ExposedPorts`) are in
+the kept `config.json`; M2's launch parses them there (`docs/design/container-engine-m2.md` §3).
+The installer itself still parses only `os`, `architecture` and `variant`. Schema version 1 was settled before the M0
 pilot data that §13 asked for; later fields must extend it compatibly or raise the version.
 
 ## 1. Executive summary
