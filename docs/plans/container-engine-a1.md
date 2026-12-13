@@ -276,7 +276,7 @@ empty env.
 - [x] `hardlinks` method: link targets, a non-isolated login, BusyBox installed again under
       the canonical spelling (`a1-busybox-canon`) with the exposure check and the shell/direct
       match on it.
-- [ ] Device request 009: `hardlinks`, then fill in its results.
+- [x] Device request 009: `hardlinks`, then fill in its results.
 
 ## Not verifiable in this box
 
@@ -393,3 +393,66 @@ This also explains why A0 passed: under run-as pr-cli used the default prefix, s
 `/data/data/…`. The `hardlinks` method checks this by installing the same image with the
 canonical spelling. If confirmed, the app on `main` is affected for any login whose first
 program is a hard link, not only `--isolated` ones; issue #78 is updated accordingly.
+
+### Request 009 (2026-12-13)
+
+Commit `7d8028d`, same phone, app context. `hardlinks` passed (1 test, 5 s); 14 result lines;
+no process left.
+
+| Run | Result |
+|-----|--------|
+| Link targets | `a1-busybox` (installed with the app's spelling): `bin/busybox` → `/data/user/0/<pkg>/files/usr/…/a1-busybox/rootfs/.l2s/.l2s.[0001` → `….[0001.0400`. `a1-busybox-canon` (same image, prefix spelled `/data/data/<pkg>/…`): the same chain under `/data/data/…` |
+| Non-isolated `pr-cli login` of `a1-busybox` | exit 1, bare "fatal error": **not only `--isolated`** |
+| `a1-busybox-canon`, direct | `none`: `ok`, exit 0; `false`, exit 1. No bind needed, not even `l2s` |
+| `a1-busybox-canon`, `login --isolated` | `ok`, exit 0; exit 1: **matches direct** |
+| Exposure on `a1-busybox-canon` | runs under all six sets (below) |
+
+**The spelling explanation holds.** The same image with link targets spelled like proot's
+canonical root runs on both paths with no binds; with the app's spelling it fails on every
+path, isolated or not. Issue #78 is updated: on `main`, any login whose first program is a
+hard link fails in the app, because the app passes `APP_PREFIX` as `/data/user/0/…`. The
+`l2s` bind set turned out unnecessary; it stays in the harness as a recorded attempt.
+
+**Exposure**, BusyBox direct under each set (markers in the test APK's files, cache and
+prefix directories, read by their canonical host paths):
+- **No marker is readable under any set.** `cat` gets ENOENT for all three.
+- `/` holds only the image's own directories. With `l2s` and the larger sets, `/data` also
+  appears, holding only the empty directories proot creates to reach the bound store
+  (`/data/data`, `/data/user`): the `l2s` bind reveals the store's path, nothing else.
+- Descriptors (with `/proc`): 0 → `/dev/null`, 1 and 2 → the harness's output file, shown
+  by its **host path** (`/data/data/<pkg>/files/a1/run-N.out`), plus `ls`'s own directory
+  descriptor. Nothing else is inherited.
+- `/proc/self/status` shows the **real UID** (10267, the app's) and `Seccomp: 2`: fake root
+  does not rewrite it. `/proc/1/root` is not there (ENOENT). `/proc/self/cwd` reads `/`.
+- Guest env keys, under every set: `PATH`, `PROOT_L2S_DIR`, `PROOT_LOADER`,
+  `PROOT_NO_SECCOMP`, `PROOT_TMP_DIR`, plus `PWD` and `SHLVL` from the shell. **proot's own
+  variables reach the guest** (§10.1); `PROOT_L2S_DIR` and `PROOT_TMP_DIR` carry host paths.
+
+## A1 outcome
+
+Acceptance, as the plan set it:
+- **Direct matches shell** for BusyBox (installed with the canonical spelling), Python and
+  nginx: same stdout, exit codes and readiness, each with **no binds**.
+- **No-shell launch** passes: scratch (static, alone in its root) with no binds; distroless
+  (dynamic glibc) starts with no binds, its check needs `/proc`.
+- **Exposure:** no marker readable under any set; descriptors 0–2 only; what `/proc` shows
+  is recorded above.
+- **Environment:** `PROOT_NO_SECCOMP`, `PROOT_LOADER`, `PROOT_TMP_DIR` and `PROOT_L2S_DIR`
+  reach the guest.
+- **Probes:** Redis runs started directly with `/proc`; its entrypoint fails at `setpriv`
+  (fake root has no capability model). PostgreSQL needs `/proc` and the whole `/dev`, then
+  stops at `shmget`: ENOSYS, or ENOSPC with `--sysvipc`.
+- Every line carries the app context (`untrusted_app`, `Seccomp: 2`); the test APK targets
+  SDK 35.
+
+What M2's design takes from A1:
+1. A direct launch (explicit argv, cwd, env) works, and needs no shell.
+2. Binds are per workload, starting from none: `/proc` for programs that read it (Redis,
+   `gosu`), the whole `/dev` for `/dev/fd` users; the rest stays unbound.
+3. Link targets must use the canonical app-data path (or pr-cli must canonicalise
+   `APP_PREFIX`); this is a `main` bug, #78.
+4. Strip or rename proot's variables before the guest sees them, and expect host paths in
+   `/proc/self/fd` and the real UID in `/proc/self/status`.
+5. Entrypoints that drop privileges the setpriv way need capability tracking in fake root,
+   and PostgreSQL needs working SysV shared memory (`--sysvipc` gives ENOSPC): both proot
+   work, NEEDS RESEARCH before M2 promises them.
