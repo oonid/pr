@@ -130,6 +130,7 @@ compares directly.
 | Set | Adds |
 |-----|------|
 | `none` | nothing: the guest root only |
+| `l2s` | `<rootfs>/.l2s` at its own host path, and also at the other app-data spelling (`/data/user/0/…` and `/data/data/…`), when `.l2s` is a directory. Added 2026-12-13 after request 007 (decision 2): BusyBox failed without it |
 | `dev` | `/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/urandom:/dev/random` |
 | `proc` | `/proc`, `/proc/self/fd:/dev/fd` |
 | `tmp` | `<rootfs>/tmp:/dev/shm` |
@@ -170,6 +171,8 @@ with the argv below. Both use the same image env, cwd and expected result.
 | PostgreSQL | `docker-entrypoint.sh postgres -c listen_addresses=127.0.0.1 -c port=55433`, `POSTGRES_PASSWORD=a1-throwaway`, with and without `--sysvipc` | — | record how far `initdb` and the server get with each | probe |
 | Distroless | `/usr/bin/python3.11 -c 'import sys,os;print(sys.version.split()[0],os.getcwd());print(open("/proc/self/maps").read().count("libc.so"))'` (`/home/nonroot`) | not possible: no shell | prints the version, `/home/nonroot`, and a nonzero libc count (the dynamic loader found glibc); exit 0 | gates no-shell launch |
 | Scratch | `/busybox printf %s ok` and `/busybox false` (`/`) | not possible: no shell | `ok`, exit 0; exit 1 | gates no-shell launch |
+| Privilege drop (after 007) | Python: `setgroups([])`, `setresgid(999,999,999)`, `setresuid(999,999,999)` with `getres*id` between, under `none` and `proc`; Redis: `setpriv` with `--clear-groups`, `--regid=999`, `--reuid=999`, then all three, running `id` (`/data`, `proc`) | — | record which call fails and with what | probe |
+| PostgreSQL, login's binds (after 007) | as above, with `l2s` plus login's isolated binds: whole `/dev`, `/proc`, `/sys`, `/proc/self/fd:/dev/fd`, `/dev/urandom:/dev/random`, `<rootfs>/tmp:/dev/shm`; with and without `--sysvipc` | — | record whether initdb reads `/dev/fd/63` and how far it gets | probe |
 
 The harness checks readiness itself (HTTP from Kotlin, Redis `PING` over a socket, a TCP
 connect for PostgreSQL), so no client program runs inside the guest. Services are stopped by
@@ -255,7 +258,21 @@ empty env.
       The steps are scripted in `scripts/explore/a1.sh` (facts, badging, install, one
       instrument call per method in the order exposure, busybox, scratch, python,
       distroless, nginx, redis, postgres, then collect and processes).
-- [ ] Fill in Results below and the report's Progress row.
+- [x] Fill in Results below and the report's Progress row.
+
+### Task 6: follow-up to request 007
+
+- [x] `l2s` bind set after `none` (`DirectLaunch`), and extra binds a spec can add after its
+      set (`LaunchSpec.extraBinds`, labelled `<set>+<binds>` in results). Red: run
+      49096579328 (6 tests fail against stubs); green: run 49097013962. Mutation check: five
+      mutants (#79, closed), run 49097669899: four fail a test of their own; the fifth
+      (`.l2s` taken when it is a file) was masked, so a test with a plain `.l2s` file was
+      added; alone against that mutant it fails (#80, run 49098287067).
+- [x] The shell path takes the same `l2s` rows through `login --custom-bind` when the direct
+      run passed with `l2s` or a larger set.
+- [x] `privdrop` method and PostgreSQL's attempts with login's binds (Runs table).
+- [ ] Device request 008: rerun every method, collect results.
+- [ ] Fill in the 008 results.
 
 ## Not verifiable in this box
 
