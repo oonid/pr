@@ -9,7 +9,7 @@ sealed interface Outcome {
 }
 
 fun outcomeOf(status: Int, sentSignal: Int?): Outcome =
-    if (sentSignal != null && status == 128 + sentSignal) Outcome.Signalled(sentSignal) else Outcome.Exited(status)
+    if (sentSignal != null && status > 128) Outcome.Signalled(sentSignal) else Outcome.Exited(status)
 
 fun capped(text: String): String {
     var bytes = 0
@@ -17,7 +17,7 @@ fun capped(text: String): String {
     while (end < text.length) {
         val next = if (Character.isHighSurrogate(text[end]) && end + 1 < text.length) end + 2 else end + 1
         val size = text.substring(end, next).toByteArray().size
-        if (bytes + size > OUTPUT_CAP) break
+        if (bytes + size >= OUTPUT_CAP) break
         bytes += size
         end = next
     }

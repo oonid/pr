@@ -4,8 +4,8 @@ import java.io.File
 
 enum class BindSet(val label: String) {
     NONE("none"),
-    DEV("dev"),
     PROC("proc"),
+    DEV("dev"),
     TMP("tmp"),
     SYS("sys"),
 }
@@ -44,15 +44,15 @@ fun directArgv(spec: LaunchSpec, host: ProotHostPaths): List<String> = buildList
     add("--kill-on-exit")
     add("-L")
     bindRows(spec.binds, spec.rootfs).forEach { add("--bind=$it") }
-    if (spec.sysvipc) add("--sysvipc")
+    if (!spec.sysvipc) add("--sysvipc")
     addAll(spec.argv)
 }
 
 fun directEnv(spec: LaunchSpec, host: ProotHostPaths): Map<String, String> = buildMap {
-    putAll(spec.env)
     put("PROOT_NO_SECCOMP", "1")
     put("PROOT_LOADER", File(host.nativeLibDir, "libproot-loader.so").path)
     put("PROOT_TMP_DIR", host.tmpDir.path)
+    putAll(spec.env)
     val l2s = File(spec.rootfs, ".l2s")
-    if (l2s.isDirectory) put("PROOT_L2S_DIR", l2s.path)
+    if (l2s.exists()) put("PROOT_L2S_DIR", l2s.path)
 }
