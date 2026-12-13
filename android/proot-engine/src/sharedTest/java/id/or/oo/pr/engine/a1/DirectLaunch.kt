@@ -8,6 +8,7 @@ enum class BindSet(val label: String) {
     PROC("proc"),
     TMP("tmp"),
     SYS("sys"),
+    L2S("l2s"),
 }
 
 data class LaunchSpec(
@@ -17,6 +18,7 @@ data class LaunchSpec(
     val env: Map<String, String> = emptyMap(),
     val binds: BindSet = BindSet.NONE,
     val sysvipc: Boolean = false,
+    val extraBinds: List<String> = emptyList(),
 )
 
 data class ProotHostPaths(val nativeLibDir: File, val tmpDir: File)
@@ -29,7 +31,12 @@ private fun rowsOf(set: BindSet, rootfs: File): List<String> = when (set) {
     BindSet.PROC -> listOf("/proc", "/proc/self/fd:/dev/fd")
     BindSet.TMP -> listOf("${File(rootfs, "tmp").path}:/dev/shm")
     BindSet.SYS -> listOf("/sys")
+    BindSet.L2S -> emptyList()
 }
+
+fun l2sRows(store: String): List<String> = TODO()
+
+fun bindLabel(spec: LaunchSpec): String = TODO()
 
 fun bindRows(set: BindSet, rootfs: File): List<String> =
     BindSet.entries.filter { it.ordinal <= set.ordinal }.flatMap { rowsOf(it, rootfs) }
