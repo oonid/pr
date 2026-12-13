@@ -225,7 +225,12 @@ pub enum InstalledSourceType {
 }
 
 pub fn get_prefix() -> String {
-    std::env::var("APP_PREFIX").unwrap_or_else(|_| "/data/data/id.or.oo.pr/files/usr".to_string())
+    let prefix = std::env::var("APP_PREFIX")
+        .unwrap_or_else(|_| "/data/data/id.or.oo.pr/files/usr".to_string());
+    std::fs::canonicalize(&prefix)
+        .ok()
+        .and_then(|path| path.into_os_string().into_string().ok())
+        .unwrap_or(prefix)
 }
 
 /// The other path of the same primary-user app data directory. L2S links store absolute host
@@ -1174,6 +1179,46 @@ mod tests {
         std::env::remove_var("PROOT_L2S_DIR");
         let args = args.expect("build_proot_args panicked");
         assert!(!args.iter().any(|a| a.ends_with("/cache")), "{:?}", args);
+    }
+
+    #[test]
+    fn the_prefix_is_canonical_when_app_prefix_goes_through_a_symlink() {
+        let _guard = env_lock().lock().expect("lock env");
+        let base = unique_temp_dir("pr-cli-canonical-prefix");
+        let real = base.join("data/data/pkg");
+        fs::create_dir_all(real.join("files/usr")).expect("create prefix");
+        fs::create_dir_all(base.join("data/user")).expect("create user dir");
+        std::os::unix::fs::symlink(base.join("data/data"), base.join("data/user/0"))
+            .expect("symlink");
+
+        std::env::set_var(
+            "APP_PREFIX",
+            base.join("data/user/0/pkg/files/usr")
+                .to_string_lossy()
+                .to_string(),
+        );
+        let prefix = get_prefix();
+        let rootfs = get_oci_container_rootfs_dir("busybox");
+        std::env::remove_var("APP_PREFIX");
+
+        let canonical = fs::canonicalize(real.join("files/usr")).expect("canonicalize");
+        assert_eq!(prefix, canonical.to_string_lossy());
+        assert_eq!(
+            rootfs,
+            canonical
+                .join("var/lib/pr/containers/busybox/rootfs")
+                .to_string_lossy()
+        );
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_prefix_that_does_not_exist_is_kept_as_given() {
+        let _guard = env_lock().lock().expect("lock env");
+        std::env::set_var("APP_PREFIX", "/nonexistent-pr-cli-prefix/files/usr");
+        let prefix = get_prefix();
+        std::env::remove_var("APP_PREFIX");
+        assert_eq!(prefix, "/nonexistent-pr-cli-prefix/files/usr");
     }
 
     #[test]
