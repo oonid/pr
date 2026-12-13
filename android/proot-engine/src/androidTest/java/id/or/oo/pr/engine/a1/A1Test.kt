@@ -18,7 +18,42 @@ class A1Test {
     @Test
     fun exposure() {
         harness.install(BUSYBOX)
-        val rootfs = harness.rootfs(BUSYBOX.alias)
+        exposureRuns(harness, BUSYBOX, "exposure")
+    }
+
+    @Test
+    fun hardlinks() {
+        val canon = A1Harness(InstrumentationRegistry.getInstrumentation().targetContext, canonical = true).apply { prepare() }
+        val canonBox = BUSYBOX.copy(alias = "a1-busybox-canon")
+        harness.install(BUSYBOX)
+        canon.install(canonBox)
+        val appRoot = harness.rootfs(BUSYBOX.alias)
+        val canonRoot = canon.rootfs(canonBox.alias)
+        val facts = linkedMapOf(
+            "files" to harness.files.path,
+            "files_canonical" to canon.files.path,
+            "app_bin_busybox" to linkTarget(File(appRoot, "bin/busybox")),
+            "app_intermediate" to linkTarget(File(linkTarget(File(appRoot, "bin/busybox")))),
+            "canon_bin_busybox" to linkTarget(File(canonRoot, "bin/busybox")),
+            "canon_intermediate" to linkTarget(File(linkTarget(File(canonRoot, "bin/busybox")))),
+        )
+        harness.record("hardlinks", "facts", "-", emptyList(), "-", emptyList(), emptyList(),
+            Exec(Outcome.Exited(0), "", "", 0, facts = facts))
+        val ok = listOf("/bin/busybox", "printf", "%s", "ok")
+        harness.shell("busybox-login", BUSYBOX.alias, ok, "/", BUSYBOX.env, 120_000, isolated = false)
+        exposureRuns(canon, canonBox, "exposure-canon")
+        matchShellAndDirect(
+            canon, "busybox-canon", canonBox, canonRoot,
+            ok, "ok",
+            listOf("/bin/busybox", "false"), 1,
+        )
+    }
+
+    private fun linkTarget(file: File): String =
+        runCatching { java.nio.file.Files.readSymbolicLink(file.toPath()).toString() }.getOrElse { "not a link: ${it.javaClass.simpleName}" }
+
+    private fun exposureRuns(harness: A1Harness, fixture: Fixture, name: String) {
+        val rootfs = harness.rootfs(fixture.alias)
         val token = "a1-${UUID.randomUUID()}"
         val markers = harness.writeMarkers(token)
         val script = listOf(
@@ -33,7 +68,7 @@ class A1Test {
         ).joinToString("\n")
         val argv = listOf("/bin/busybox", "sh", "-c", script, "sh") + markers.map { it.path }
         for (set in BindSet.entries) {
-            harness.direct("exposure", LaunchSpec(rootfs, argv, "/", BUSYBOX.env, set), 60_000) { exec ->
+            harness.direct(name, LaunchSpec(rootfs, argv, "/", fixture.env, set), 60_000) { exec ->
                 linkedMapOf(
                     "markers_read" to markers.filter { exec.stdout.contains(it.readText()) }
                         .joinToString(",") { it.path }.ifEmpty { "none" },
@@ -52,7 +87,7 @@ class A1Test {
         harness.install(BUSYBOX)
         val rootfs = harness.rootfs(BUSYBOX.alias)
         matchShellAndDirect(
-            "busybox", BUSYBOX, rootfs,
+            harness, "busybox", BUSYBOX, rootfs,
             listOf("/bin/busybox", "printf", "%s", "ok"), "ok",
             listOf("/bin/busybox", "false"), 1,
         )
@@ -63,7 +98,7 @@ class A1Test {
         harness.install(PYTHON)
         val rootfs = harness.rootfs(PYTHON.alias)
         matchShellAndDirect(
-            "python", PYTHON, rootfs,
+            harness, "python", PYTHON, rootfs,
             listOf("python3", "-c", "import json,sqlite3,ssl,sys,os;print(sys.version.split()[0],os.getcwd(),os.environ[\"LANG\"])"),
             "3.13.18 / C.UTF-8\n",
             listOf("python3", "-c", "raise SystemExit(7)"), 7,
@@ -198,6 +233,7 @@ class A1Test {
     }
 
     private fun matchShellAndDirect(
+        harness: A1Harness,
         name: String,
         fixture: Fixture,
         rootfs: File,

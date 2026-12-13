@@ -43,10 +43,10 @@ class Probe(
     val watch: String,
 )
 
-class A1Harness(context: Context) {
+class A1Harness(context: Context, val canonical: Boolean = false) {
 
-    val files: File = context.filesDir
-    val cache: File = context.cacheDir
+    val files: File = context.filesDir.let { if (canonical) it.canonicalFile else it }
+    val cache: File = context.cacheDir.let { if (canonical) it.canonicalFile else it }
     val prefix = File(files, "usr")
     val libDir = File(context.applicationInfo.nativeLibraryDir)
     val proot = ProotHostPaths(libDir, cache)
@@ -210,12 +210,14 @@ class A1Harness(context: Context) {
         env: Map<String, String>,
         timeoutMs: Long,
         binds: List<String> = emptyList(),
+        isolated: Boolean = true,
     ): Exec {
         val command = shellCommand(argv, cwd, env)
-        val login = prCli("login", alias, "--isolated") + binds.flatMap { listOf("--custom-bind", it) } + listOf("--", command)
+        val login = prCli("login", alias) + (if (isolated) listOf("--isolated") else emptyList()) + binds.flatMap { listOf("--custom-bind", it) } + listOf("--", command)
         val exec = run(login, prCliEnv(), timeoutMs)
         val withCommand = Exec(exec.outcome, exec.stdout, exec.stderr, exec.durationMs, facts = mapOf("command" to command))
-        val label = if (binds.isEmpty()) "login-isolated" else "login-isolated+" + binds.joinToString(",")
+        val base = if (isolated) "login-isolated" else "login"
+        val label = if (binds.isEmpty()) base else "$base+" + binds.joinToString(",")
         record(fixture, "shell", label, argv, cwd, env.keys, emptyList(), withCommand)
         return exec
     }
