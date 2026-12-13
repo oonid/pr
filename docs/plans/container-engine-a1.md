@@ -246,7 +246,7 @@ empty env.
 ### Task 5: CI, then the device request
 
 - [x] Push; CI must pass (`:proot-engine:testDebugUnitTest`, `:proot-engine:assembleDebugAndroidTest`).
-- [ ] Write the device request: build `./gradlew :proot-engine:assembleDebugAndroidTest`,
+- [x] Write the device request: build `./gradlew :proot-engine:assembleDebugAndroidTest`,
       install `proot-engine/build/outputs/apk/androidTest/debug/proot-engine-debug-androidTest.apk`,
       check the target SDK, run
       `adb shell am instrument -w -r -e class id.or.oo.pr.engine.a1.A1Test id.or.oo.pr.engine.test/androidx.test.runner.AndroidJUnitRunner`
@@ -266,4 +266,70 @@ against the registries on 2026-12-12.
 
 ## Results
 
-(filled in after the device request)
+### Request 007 (2026-12-13)
+
+Commit `8f45ee5`, same phone as A0 (Samsung, Android 17 SDK 37, arm64, GKI 6.6, 4 KiB pages),
+over `adb`. Test APK `id.or.oo.pr.engine.test`: `targetSdkVersion:'35'`, INTERNET and
+ACCESS_NETWORK_STATE, the three native executables extracted. Every result line carries
+`u:r:untrusted_app…` and `Seccomp: 2`: the app context, not run-as. 50 result lines; all
+eight methods ran, in 2 min 28 s, with no process left afterwards. Installs by digest:
+BusyBox 3.2 s, Python 6.4 s, nginx 10.0 s, Redis 8.8 s, PostgreSQL 13.3 s, distroless
+92.7 s (43 layers), 693 MB in the prefix. Durations are 100 ms steps: Android's
+`Process.waitFor(timeout)` polls every 100 ms, so they are upper bounds.
+
+| Fixture | Direct: smallest set, result | Shell (`login --isolated`) | Gate |
+|---------|------------------------------|----------------------------|------|
+| Python | `none`: `3.13.18 / C.UTF-8`, exit 0; exit 7 | same stdout, exit 0; exit 7 | **pass**: match |
+| nginx | `none`: `GET /` 200 after 206 ms; SIGQUIT to the master, proot exits 0; no survivors | through the entrypoint: 200 after 204 ms; exit 0; no survivors | **pass**: match |
+| Scratch | `none`: `ok`, exit 0; exit 1 | no shell | **pass** |
+| Distroless | `proc`: `3.11.2 /home/nonroot`, libc mapped 4 times, exit 0. Under `none` and `dev` Python started and printed the first line, then could not open `/proc/self/maps` (the check needs `/proc`, Python does not) | no shell | **pass** |
+| BusyBox | every set: proot exits 1 before launch with only `fatal error: see 'libproot.so --help'` | exits 1 the same way | **fail**: both paths, cause below |
+| Exposure | every set fails as BusyBox does: no data | — | not measured |
+| Redis, entrypoint | every set: `setpriv: setresgid failed: Operation not permitted`, exit 127 | same | probe |
+| Redis, direct | `none`, `dev`: exit 1, `Failed to test the kernel for a bug…` (Redis reads `/proc`); `proc`: `PONG` after 209 ms, SIGTERM, exit 0, no survivors | — | probe: runs with `proc` |
+| PostgreSQL | `none`, `dev`: `gosu`: `stat /proc/self/exe: no such file or directory`; `proc` and up: initdb starts, then `could not open file "/dev/fd/63" for reading`; the same with `--sysvipc`, which is never reached | — | probe |
+
+**BusyBox: hard links under isolation.** The BusyBox image's programs are hard links (every
+applet links to one binary). pr-cli installs a hard link in the link2symlink layout: the
+name is a symlink to `<rootfs>/.l2s/.l2s.<name>NNNN`, an **absolute host path**, spelled with
+the prefix it was given (`/data/user/0/<pkg>/…`, the app's `filesDir`). proot reads an
+absolute symlink target as a guest path (`docs/important-notes.md`, "L2S links and the two
+app-data paths"), and login reaches those paths only because it binds the app directory
+under both spellings. With `--isolated` and on the direct path nothing binds it. Reading proot's source, its
+start-up lookup of the program most likely ends in `detranslate_path`, which fails without a
+message (`-EPERM`) for a host path outside its canonical root (`/data/data/<pkg>/…`, where
+`/data/user/0` leads). That is why stderr holds only "fatal error". Evidence: the same
+BusyBox binary copied into the scratch root as a regular file runs with `none`; Python,
+whose programs are not hard links, runs on both paths; A0's BusyBox pass used a
+non-isolated login. The `/bin/sh` the shell path starts is a hard link too, so `login
+--isolated` fails for this image in the app as it stands on `main`.
+
+**Redis: privilege drop in the app context.** Under run-as (006) `setpriv` got past
+`setresgid` and failed at the capability call; in the app it fails at `setresgid` itself.
+Cause not known yet (NEEDS RESEARCH): fake root emulates `setresgid` (`fake_id0` turns the
+call into a no-op on entry and answers it on exit, allowing any value while the fake
+effective UID is 0), so the EPERM comes from some path that differs between run-as and the
+app context. Redis started as root with its own argv
+runs and stops cleanly once `/proc` is bound.
+
+**PostgreSQL.** `gosu` needs `/proc`; with it, initdb stops reading its password file from
+the entrypoint's `<(…)` (`/dev/fd/63`). A0's login got past that point to `shmget`, so the
+binding `/proc/self/fd:/dev/fd` behaves differently here: either the app context or the
+missing whole-`/dev` bind. `--sysvipc` is not reached. `gosu`'s privilege drop may meet the
+same EPERM as Redis's `setpriv`.
+
+**What A1 settles so far.**
+- Launch without a shell works: a static binary in a root holding only itself, and a
+  dynamically linked glibc program (distroless) with no binds at all.
+- Direct launch matches login's shell path for Python and nginx, with **no binds**: no
+  `/dev`, `/proc`, `/tmp` or `/sys`. Readiness and stop by signal work the same way.
+- Binds are a per-workload fact: Redis, distroless's check and PostgreSQL's `gosu` need
+  `/proc`; none of the fixtures needed `dev`, `tmp` or `sys` before failing for another
+  reason.
+- Images with hard-linked programs need the container's own `.l2s` store reachable at its
+  host path, or links stored another way. This also breaks `login --isolated` today.
+- Redis's privilege drop (`setpriv`) fails in the app context; PostgreSQL's (`gosu`) is not
+  reached yet.
+
+**Not answered yet:** exposure (markers, descriptors, `/proc/1/root`, the guest's own env
+keys) and BusyBox's shell/direct match, both blocked by the hard-link failure.
