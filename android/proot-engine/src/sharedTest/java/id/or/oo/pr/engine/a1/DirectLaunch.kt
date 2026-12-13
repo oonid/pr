@@ -31,7 +31,7 @@ private fun rowsOf(set: BindSet, rootfs: File): List<String> = when (set) {
     BindSet.PROC -> listOf("/proc", "/proc/self/fd:/dev/fd")
     BindSet.TMP -> listOf("${File(rootfs, "tmp").path}:/dev/shm")
     BindSet.SYS -> listOf("/sys")
-    BindSet.L2S -> File(rootfs, ".l2s").let { if (it.isDirectory) l2sRows(it.path) else emptyList() }
+    BindSet.L2S -> File(rootfs, ".l2s").let { if (it.exists()) l2sRows(it.path) else emptyList() }
 }
 
 private const val USER_0 = "/data/user/0/"
