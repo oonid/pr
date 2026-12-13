@@ -273,6 +273,19 @@ only that. proot resolves a symlink's absolute target as a guest path, so under 
 L2S link made by the app (gcc, cc, ...) failed `execve` with ENOENT while `stat` still worked.
 `build_proot_args()` now also binds the other path of the app directory (`app_dir_alias()`).
 
+A second failure had the same root (issue #78). When proot starts a program that is an L2S
+link, its link2symlink hook replaces the resolved host path with the link's raw target, and
+`detranslate_path` then has to find that path under proot's root or a binding. Both are
+canonical (`realpath`), `/data/data/<pkg>/…`, so a target spelled `/data/user/0/<pkg>/…`
+matched neither, and proot exited with only `fatal error: see 'proot --help'`, isolated or
+not, whatever was bound. The busybox image, where every program and `/bin/sh` is a hard
+link, could not log in from the app. `get_prefix()` now canonicalises `APP_PREFIX` (kept as
+given when it does not exist), so pr-cli builds the rootfs, `PROOT_L2S_DIR` and every link
+it writes from `/data/data/<pkg>/…`. Containers installed before keep their
+`/data/user/0` targets: hard-linked programs in them still run when a shell or another
+program starts them, but not as the first program of a login; reinstalling the container
+rewrites them.
+
 ### The link2symlink store
 
 The store, as it works now (`link2symlink.c`; pr-cli's install-time code in `oci.rs`
