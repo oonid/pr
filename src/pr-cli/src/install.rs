@@ -2382,6 +2382,36 @@ mod tests {
     }
 
     #[test]
+    fn launch_resolves_both_names_of_an_extracted_hardlink_to_its_data() {
+        let tmp = unique_temp_dir("pr-cli-extract-hardlink-resolve");
+        fs::create_dir_all(&tmp).expect("mkdir tmp");
+        let archive = tmp.join("rootfs.tar.xz");
+        write_raw_xz_tar(
+            &archive,
+            &[
+                RawEntry::File("top/bin/busybox", b"busybox", 0o755),
+                RawEntry::Hardlink("top/bin/printf", "top/bin/busybox"),
+            ],
+        );
+        let rootfs = tmp.join("rootfs");
+        extract_tarball(
+            archive.to_str().unwrap(),
+            rootfs.to_str().unwrap(),
+            Some(1),
+            &[],
+        )
+        .expect("extract");
+
+        let hosts: Vec<_> = ["/bin/busybox", "/bin/printf"]
+            .iter()
+            .map(|guest| crate::guest_path::resolve(&rootfs, guest).map(|r| r.host))
+            .collect();
+        let data = rootfs.join(".l2s/.l2s.busybox0001.0002");
+        let _ = fs::remove_dir_all(&tmp);
+        assert_eq!(hosts, vec![Ok(data.clone()), Ok(data)]);
+    }
+
+    #[test]
     fn a_tarball_cannot_replace_the_store_with_a_symlink() {
         let tmp = unique_temp_dir("pr-cli-extract-l2s-symlink");
         let outside = tmp.join("outside");
