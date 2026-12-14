@@ -43,14 +43,14 @@ class Probe(
     val watch: String,
 )
 
-class A1Harness(context: Context, val canonical: Boolean = false) {
+class A1Harness(context: Context, val canonical: Boolean = false, name: String = "a1") {
 
     val files: File = context.filesDir.let { if (canonical) it.canonicalFile else it }
     val cache: File = context.cacheDir.let { if (canonical) it.canonicalFile else it }
     val prefix = File(files, "usr")
     val libDir = File(context.applicationInfo.nativeLibraryDir)
     val proot = ProotHostPaths(libDir, cache)
-    val work = File(files, "a1")
+    val work = File(files, name)
     val results = File(work, "results.jsonl")
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private var runs = 0
