@@ -203,18 +203,11 @@ class M2Test {
             command = listOf("python3", "-c", "import subprocess;print(subprocess.run(['sh','-c','echo nested'],capture_output=True,text=True).stdout.strip())"),
         )
         val default = launch("python-default", PYTHON.alias)
-        val lib = File(rootfs, "tmp/m2-lib").apply { deleteRecursively(); mkdirs() }
-        File(lib, "libc.so.6").writeBytes(ByteArray(0))
-        val broken = launch("python-ld-library-path", PYTHON.alias, listOf("--env", "LD_LIBRARY_PATH=/tmp/m2-lib"), listOf("python3", "-c", "pass"))
-        val unused = launch("python-ld-library-path", PYTHON.alias, listOf("--env", "LD_LIBRARY_PATH=/tmp/m2-none"), listOf("python3", "-c", "pass"))
-        launch(
-            "python-ld-library-path-probe", PYTHON.alias,
-            listOf("--bind", "proc", "--env", "LD_LIBRARY_PATH=/tmp/m2-lib"),
-            listOf("python3", "-c", LOADER_PROBE),
-        ) { ran ->
-            ran.stdout.lines().filter { it.contains('=') }.associate { it.substringBefore('=') to it.substringAfter('=') }
+        val libpython = File(rootfs, "usr/local/lib").list().orEmpty().firstOrNull { LIBPYTHON.matches(it) }
+        val broken = libpython?.let { name ->
+            brokenLibrary("python-ld-library-path", PYTHON.alias, rootfs, name, emptyList(), listOf("python3", "-c", "pass"))
         }
-        lib.deleteRecursively()
+        val unused = launch("python-ld-library-path", PYTHON.alias, listOf("--env", "LD_LIBRARY_PATH=/tmp/m2-none"), listOf("python3", "-c", "pass"))
 
         assertEquals(Outcome.Exited(0), check.outcome)
         assertEquals("3.13.18 / C.UTF-8\n", check.stdout)
@@ -222,7 +215,8 @@ class M2Test {
         assertEquals(Outcome.Exited(0), nested.outcome)
         assertEquals("nested\n", nested.stdout)
         assertEquals(Outcome.Exited(0), default.outcome)
-        assertTrue("${broken.outcome} ${broken.stderr}", broken.outcome != Outcome.Exited(0) && broken.stderr.contains("libc.so.6"))
+        assertNotNull("no libpython3.*.so.1.0 in /usr/local/lib", libpython)
+        assertTrue("${broken!!.outcome} ${broken.stderr}", broken.outcome != Outcome.Exited(0) && broken.stderr.contains(libpython!!))
         assertEquals(Outcome.Exited(0), unused.outcome)
     }
 
@@ -255,6 +249,8 @@ class M2Test {
         val options = listOf("--bind", "proc", "--user", "root")
         val planned = plan("distroless", DISTROLESS.alias, options, command)
         val exec = launch("distroless", DISTROLESS.alias, options, command, 60_000)
+        val rootfs = harness.rootfs(DISTROLESS.alias)
+        val broken = brokenLibrary("distroless-ld-library-path", DISTROLESS.alias, rootfs, "libc.so.6", options, listOf("-c", "pass"))
 
         assertEquals(Outcome.Exited(125), asImage.outcome)
         assertTrue(asImage.stderr, asImage.stderr.contains("pr-cli: launch: USER_UNSUPPORTED:"))
@@ -263,6 +259,15 @@ class M2Test {
         assertEquals(listOf("/usr/bin/python3.11") + command, strings(planned, "argv"))
         assertEquals(Outcome.Exited(0), exec.outcome)
         assertTrue(exec.stdout, Regex("3\\.11\\.\\d+ /home/nonroot\n[1-9]\\d*\n").matches(exec.stdout))
+        assertTrue("${broken.outcome} ${broken.stderr}", broken.outcome != Outcome.Exited(0) && broken.stderr.contains("libc.so.6"))
+    }
+
+    private fun brokenLibrary(name: String, alias: String, rootfs: File, library: String, options: List<String>, command: List<String>): Exec {
+        val lib = File(rootfs, "tmp/m2-lib").apply { deleteRecursively(); mkdirs() }
+        File(lib, library).writeBytes(ByteArray(0))
+        val exec = launch(name, alias, options + listOf("--env", "LD_LIBRARY_PATH=/tmp/m2-lib"), command)
+        lib.deleteRecursively()
+        return exec
     }
 
     private fun elf(machine: Int, interpreter: String?): ByteArray {
@@ -298,16 +303,7 @@ class M2Test {
         private val NGINX = A1Test.NGINX
         private val DISTROLESS = A1Test.DISTROLESS
 
-        private val LOADER_PROBE = listOf(
-            "import os,struct",
-            "a=open('/proc/self/auxv','rb').read()",
-            "v=dict(struct.unpack_from('QQ',a,i) for i in range(0,len(a)-15,16))",
-            "e=open('/proc/self/environ','rb').read().split(b'\\0')",
-            "print('os_environ='+str(os.environ.get('LD_LIBRARY_PATH')))",
-            "print('proc_environ='+str([x.decode() for x in e if x.startswith(b'LD_LIBRARY_PATH=')]))",
-            "print('at_secure='+str(v.get(23)))",
-            "print('libc='+str(sorted({l.split()[-1] for l in open('/proc/self/maps') if 'libc.so' in l})))",
-        ).joinToString("\n")
+        private val LIBPYTHON = Regex("libpython3\\.\\d+\\.so\\.1\\.0")
 
         private val NGINX_CONF = """
             worker_processes 1;
