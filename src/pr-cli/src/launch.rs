@@ -607,15 +607,100 @@ pub fn prepare(options: &LaunchOptions) -> Result<LaunchPlan, LaunchError> {
     )
 }
 
+fn proot_env(rootfs: &Path) -> Vec<(String, String)> {
+    let tmp = std::env::var("PROOT_TMP_DIR")
+        .or_else(|_| std::env::var("TMPDIR"))
+        .unwrap_or_else(|_| format!("{}/tmp", crate::shared::get_prefix()));
+    let mut env = vec![
+        ("PROOT_NO_SECCOMP".to_string(), "1".to_string()),
+        (
+            "PROOT_LOADER".to_string(),
+            crate::shared::get_native_loader(),
+        ),
+        ("PROOT_TMP_DIR".to_string(), tmp.clone()),
+        ("TMPDIR".to_string(), tmp),
+    ];
+    let store = rootfs.join(".l2s");
+    if std::fs::symlink_metadata(&store).is_ok_and(|metadata| metadata.is_dir()) {
+        env.push((
+            "PROOT_L2S_DIR".to_string(),
+            store.to_string_lossy().into_owned(),
+        ));
+    }
+    env
+}
+
+fn guest_env_bytes(env: &[String]) -> Vec<u8> {
+    env.iter()
+        .flat_map(|entry| entry.bytes().chain(std::iter::once(0)))
+        .collect()
+}
+
+fn env_descriptor(bytes: &[u8]) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let mut fds = [0; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    let capacity = unsafe { libc::fcntl(write.as_raw_fd(), libc::F_GETPIPE_SZ) };
+    if capacity < 0 || (capacity as usize) < bytes.len() {
+        let wanted = libc::c_int::try_from(bytes.len()).unwrap_or(libc::c_int::MAX);
+        let set = unsafe { libc::fcntl(write.as_raw_fd(), libc::F_SETPIPE_SZ, wanted) };
+        if set < 0 || (set as usize) < bytes.len() {
+            return Err(std::io::Error::other(
+                "the guest environment does not fit in a pipe",
+            ));
+        }
+    }
+    std::fs::File::from(write).write_all(bytes)?;
+    if unsafe { libc::fcntl(read.as_raw_fd(), libc::F_SETFD, 0) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(read)
+}
+
+pub fn start(plan: &LaunchPlan) -> LaunchError {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let rootfs = Path::new(&plan.rootfs);
+    if plan.binds.contains(&BindKind::Shm) && !crate::shared::ensure_rootfs_tmp(&plan.rootfs) {
+        return LaunchError::launch(
+            "PROOT_START_FAILED",
+            format!("cannot create {}/tmp for the shm bind", plan.rootfs),
+        );
+    }
+    crate::login::refresh_resolv_conf(rootfs);
+    let descriptor = match env_descriptor(&guest_env_bytes(&plan.env)) {
+        Ok(descriptor) => descriptor,
+        Err(error) => {
+            return LaunchError::launch(
+                "PROOT_START_FAILED",
+                format!("cannot pass the guest environment to proot: {}", error),
+            )
+        }
+    };
+    let error = std::process::Command::new(crate::shared::get_native_proot())
+        .arg(format!("--guest-env-fd={}", descriptor.as_raw_fd()))
+        .args(&plan.proot_args)
+        .env_clear()
+        .envs(proot_env(rootfs))
+        .exec();
+    LaunchError::launch(
+        "PROOT_START_FAILED",
+        format!("cannot start proot: {}", error),
+    )
+}
+
 pub fn command_launch(options: &LaunchOptions, plan_only: bool, json: bool) -> i32 {
     let result = prepare(options).and_then(|plan| {
         if plan_only {
             Ok(plan)
         } else {
-            Err(LaunchError::launch(
-                "LAUNCH_NOT_AVAILABLE",
-                "starting a container is not available yet; use --plan",
-            ))
+            Err(start(&plan))
         }
     });
     match result {
@@ -1191,6 +1276,24 @@ mod tests {
                 String::from_utf8_lossy(config)
             );
         }
+    }
+
+    #[test]
+    fn the_env_descriptor_carries_more_than_a_default_pipe_and_survives_exec() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+
+        let env = vec![format!("BIG={}", "x".repeat(100 * 1024)), "A=1".to_string()];
+        let bytes = guest_env_bytes(&env);
+        assert!(bytes.ends_with(b"\0A=1\0"));
+        let descriptor = env_descriptor(&bytes).expect("descriptor");
+        let flags = unsafe { libc::fcntl(descriptor.as_raw_fd(), libc::F_GETFD) };
+        assert_eq!(flags & libc::FD_CLOEXEC, 0);
+        let mut read = Vec::new();
+        fs::File::from(descriptor)
+            .read_to_end(&mut read)
+            .expect("read descriptor");
+        assert_eq!(read, bytes);
     }
 
     #[test]
