@@ -8,7 +8,7 @@ confirmed 2026-12-13). One branch per step from `explore/container-engine`, each
 | 1. Keep the image config at install (§3) | `m2/config` | Done: PR #85 |
 | 2. Launch plan, validation, resolver, `launch --plan` (§4–§6, §8, §9) | `m2/plan` | Done: PR #86 |
 | 3. proot `--guest-env-fd`; launch starts proot (§7) | `m2/guest-env` | Done: PR #87 (device check in step 4) |
-| 4. Device acceptance test and request (§11) | `m2/device` | In progress: request 012 |
+| 4. Device acceptance test and request (§11) | `m2/device` | Done: PR #88, requests 012–014 |
 
 ## Step 1: config kept at install
 
@@ -154,3 +154,24 @@ showed the variable delivered and honoured as far as the environment goes: in `o
 The check now breaks a library each loader really loads: `libpython3.*.so.1.0` for Python (musl
 searches `LD_LIBRARY_PATH` before the run path) and `libc.so.6` for distroless (glibc). The probe
 is gone.
+
+### Request 014 (2026-12-14, commit `3bd0f35`): M2 accepted
+
+All seven methods pass on the device (Android 17, arm64, app context), with the binaries of
+`d78ed49`. The new loader checks fail where they should: Python (musl) with `Error loading shared
+library libpython3.13.so.1.0: Exec format error`, distroless (glibc) with `libc.so.6: file too
+short`, both exit 127; with `LD_LIBRARY_PATH` at a missing directory Python exits 0.
+
+§11 against the device:
+1. BusyBox, Python, nginx, distroless through `launch`: A1's stdout, exit codes and nginx's
+   readiness and SIGQUIT stop; the image's default command and overrides. nginx runs through its
+   entrypoint with `dev-basic`; distroless needs `--user root` (its `User` is 65532).
+2. A link under the other app-data spelling: `LINK_SPELLING`.
+3. Every typed failure the device can produce, with its exit code, nothing started.
+4. The guest's environment is exactly the plan's; no `PROOT_*`, `APP_*`, `ANDROID_*`, `TMPDIR`;
+   `LD_LIBRARY_PATH` reaches both loaders.
+5. No A1 marker readable with no binds, each kind, or all of them.
+6. The app's Test, 91/91 on Alpine and Ubuntu 26.04, with the new `libproot.so` (012).
+
+Found on the way: the resolver did not follow install's two-level hard-link store (012, fixed in
+`d1801ad`). Open items stay as the design's §12.
