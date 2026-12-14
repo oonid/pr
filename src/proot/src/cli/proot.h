@@ -64,6 +64,7 @@ static int handle_option_link2symlink(Tracee *tracee, const Cli *cli, const char
 static int handle_option_ashmem_memfd(Tracee *tracee, const Cli *cli, const char *value);
 static int handle_option_sysvipc(Tracee *tracee, const Cli *cli, const char *value);
 static int handle_option_kill_on_exit(Tracee *tracee, const Cli *cli, const char *value);
+static int handle_option_guest_env_fd(Tracee *tracee, const Cli *cli, const char *value);
 static int handle_option_L(Tracee *tracee, const Cli *cli, const char *value);
 static int handle_option_H(Tracee *tracee, const Cli *cli, const char *value);
 static int handle_option_p(Tracee *tracee, const Cli *cli, const char *value);
@@ -159,6 +160,17 @@ Copyright (C) 2015 STMicroelectronics, licensed under GPL v2 or later.",
 	  .detail = "\tWhen the executed command leaves orphean or detached processes\n\
 \taround, proot waits until all processes possibly terminate. This option forces\n\
 \tthe immediate termination of all tracee processes when the main command exits.",
+	},
+	{ .class = "Regular options",
+	  .arguments = {
+		{ .name = "--guest-env-fd", .separator = '=', .value = "fd" },
+		{ .name = NULL, .separator = '\0', .value = NULL } },
+	  .handler = handle_option_guest_env_fd,
+	  .description = "Start the command with the environment read from *fd*.",
+	  .detail = "\tThe file descriptor holds NUL-terminated NAME=VALUE entries, at\n\
+\tmost 256 KiB.  They become the whole environment of the command;\n\
+\tPRoot keeps its own environment and reads its settings from it.\n\
+\tThe descriptor is read and closed before the command starts.",
 	},
 	{ .class = "Regular options",
 	  .arguments = {

@@ -23,7 +23,8 @@
 #include <string.h>    /* str*(3), */
 #include <assert.h>    /* assert(3), */
 #include <stdio.h>     /* printf(3), fflush(3), */
-#include <unistd.h>    /* write(2), */
+#include <unistd.h>    /* write(2), read(2), close(2), */
+#include <errno.h>     /* errno, EINTR, */
 
 #include "cli/cli.h"
 #include "cli/note.h"
@@ -195,6 +196,88 @@ static int handle_option_0(Tracee *tracee, const Cli *cli, const char *value UNU
 static int handle_option_kill_on_exit(Tracee *tracee, const Cli *cli UNUSED, const char *value UNUSED)
 {
 	tracee->killall_on_exit = true;
+	return 0;
+}
+
+#define GUEST_ENV_MAX (256 * 1024)
+
+static char **read_guest_env(Tracee *tracee, int fd)
+{
+	char *buffer;
+	char **env;
+	size_t size = 0;
+	size_t count = 0;
+	size_t i;
+	ssize_t got;
+
+	buffer = talloc_size(tracee, GUEST_ENV_MAX + 1);
+	if (buffer == NULL) {
+		note(tracee, ERROR, INTERNAL, "--guest-env-fd: not enough memory");
+		close(fd);
+		return NULL;
+	}
+
+	while (size <= GUEST_ENV_MAX) {
+		got = read(fd, buffer + size, GUEST_ENV_MAX + 1 - size);
+		if (got < 0 && errno == EINTR)
+			continue;
+		if (got < 0) {
+			note(tracee, ERROR, SYSTEM, "--guest-env-fd: read(%d)", fd);
+			close(fd);
+			return NULL;
+		}
+		if (got == 0)
+			break;
+		size += got;
+	}
+	close(fd);
+
+	if (size > GUEST_ENV_MAX) {
+		note(tracee, ERROR, USER, "--guest-env-fd: more than %d bytes", GUEST_ENV_MAX);
+		return NULL;
+	}
+	if (size > 0 && buffer[size - 1] != '\0') {
+		note(tracee, ERROR, USER, "--guest-env-fd: the last entry does not end with NUL");
+		return NULL;
+	}
+
+	for (i = 0; i < size; i++)
+		if (buffer[i] == '\0')
+			count++;
+
+	env = talloc_array(tracee, char *, count + 1);
+	if (env == NULL) {
+		note(tracee, ERROR, INTERNAL, "--guest-env-fd: not enough memory");
+		return NULL;
+	}
+
+	count = 0;
+	for (i = 0; i < size; i += strlen(buffer + i) + 1)
+		if (buffer[i] != '\0')
+			env[count++] = buffer + i;
+	env[count] = NULL;
+
+	return env;
+}
+
+static int handle_option_guest_env_fd(Tracee *tracee, const Cli *cli UNUSED, const char *value)
+{
+	int status;
+	int fd;
+
+	status = parse_integer_option(tracee, &fd, value, "--guest-env-fd");
+	if (status < 0)
+		return status;
+
+	if (fd < 0) {
+		note(tracee, ERROR, USER, "--guest-env-fd: %d is not a file descriptor", fd);
+		return -1;
+	}
+
+	tracee->guest_env = read_guest_env(tracee, fd);
+	if (tracee->guest_env == NULL)
+		return -1;
+
 	return 0;
 }
 
