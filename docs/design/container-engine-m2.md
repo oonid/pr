@@ -152,8 +152,10 @@ Built in this order, each step a pure function with its own tests:
 5. **cwd.** `--cwd`, else `WorkingDir`, else `/`. Resolved inside the rootfs (§6); a missing or
    non-directory cwd is `CWD_NOT_FOUND`. This replaces proot's silent fallback to `/`.
 6. **Program.** Resolve argv[0] (§6): absolute paths inside the rootfs; a bare name through the
-   effective guest `PATH`. The resolved absolute guest path replaces argv[0]'s lookup, so proot's
-   `which`, which searches the **host** `PATH`, is never used. argv[0] itself is passed as given.
+   effective guest `PATH` (absolute entries only), or from the cwd for a relative path with a
+   `/`. proot gets the resolved absolute guest path in place of argv[0], so its `which`, which
+   searches the **host** `PATH`, is never used. proot has no separate argv[0], so the program
+   sees that path as argv[0]; the plan keeps `argv` as composed.
 7. **User.** §9.
 8. **Binds.** §8.
 
