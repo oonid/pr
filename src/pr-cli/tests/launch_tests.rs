@@ -16,12 +16,16 @@ cat "/proc/self/fd/$fd" > "$d/guest"
 exit 7
 "#;
 
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct Fixture {
     base: PathBuf,
+    _serial: std::sync::MutexGuard<'static, ()>,
 }
 
 impl Fixture {
     fn new(name: &str) -> Self {
+        let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("time")
@@ -40,7 +44,10 @@ impl Fixture {
             .expect("chmod fake proot");
         fs::create_dir_all(base.join("cache")).expect("cache dir");
         let base = fs::canonicalize(base).expect("canonical base");
-        Self { base }
+        Self {
+            base,
+            _serial: serial,
+        }
     }
 
     fn bin(&self) -> PathBuf {
