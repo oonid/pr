@@ -27,6 +27,47 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(clap::Args)]
+struct LaunchArgs {
+    alias: String,
+    #[arg(long)]
+    entrypoint: Option<String>,
+    #[arg(long = "env")]
+    env: Vec<String>,
+    #[arg(long)]
+    unset_env: Vec<String>,
+    #[arg(long)]
+    cwd: Option<String>,
+    #[arg(long, value_enum)]
+    bind: Vec<pr_cli::launch::BindKind>,
+    #[arg(long)]
+    sysvipc: bool,
+    #[arg(long, value_parser = ["root"])]
+    user: Option<String>,
+    #[arg(long)]
+    plan: bool,
+    #[arg(long)]
+    json: bool,
+    #[arg(last = true)]
+    args: Vec<String>,
+}
+
+impl LaunchArgs {
+    fn options(&self) -> pr_cli::launch::LaunchOptions {
+        pr_cli::launch::LaunchOptions {
+            alias: self.alias.clone(),
+            entrypoint: self.entrypoint.clone(),
+            env: self.env.clone(),
+            unset_env: self.unset_env.clone(),
+            cwd: self.cwd.clone(),
+            binds: self.bind.clone(),
+            sysvipc: self.sysvipc,
+            user_root: self.user.is_some(),
+            args: self.args.clone(),
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
     Install {
@@ -63,6 +104,8 @@ enum Commands {
         #[arg(long, required = true)]
         json: bool,
     },
+    #[command(hide = true)]
+    Launch(LaunchArgs),
     Backup {
         distro: String,
         #[arg(long)]
@@ -426,6 +469,13 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Commands::Launch(args) => {
+            std::process::exit(pr_cli::launch::command_launch(
+                &args.options(),
+                args.plan,
+                args.json,
+            ));
+        }
         Commands::Backup { distro, output } => {
             if let Err(e) = commands_extra::command_backup(&distro, output.as_deref()) {
                 eprintln!("Error: {}", e);
@@ -543,6 +593,81 @@ mod tests {
             }
             _ => panic!("Expected Login command"),
         }
+    }
+
+    fn launch_args(args: &[&str]) -> Result<LaunchArgs, clap::Error> {
+        let mut argv = vec!["pr-cli", "launch"];
+        argv.extend_from_slice(args);
+        match Cli::try_parse_from(argv)?.command {
+            Commands::Launch(args) => Ok(args),
+            _ => panic!("expected the launch command"),
+        }
+    }
+
+    #[test]
+    fn launch_options_reach_the_plan() {
+        let args = launch_args(&[
+            "box",
+            "--entrypoint",
+            "/bin/sh",
+            "--env",
+            "A=1",
+            "--env",
+            "B=",
+            "--unset-env",
+            "C",
+            "--cwd",
+            "/srv",
+            "--bind",
+            "proc",
+            "--bind",
+            "shm",
+            "--sysvipc",
+            "--user",
+            "root",
+            "--plan",
+            "--json",
+            "--",
+            "-c",
+            "echo hi",
+        ])
+        .expect("parse launch");
+        assert!(args.plan);
+        assert!(args.json);
+        let options = args.options();
+        assert_eq!(options.alias, "box");
+        assert_eq!(options.entrypoint.as_deref(), Some("/bin/sh"));
+        assert_eq!(options.env, vec!["A=1".to_string(), "B=".to_string()]);
+        assert_eq!(options.unset_env, vec!["C".to_string()]);
+        assert_eq!(options.cwd.as_deref(), Some("/srv"));
+        assert_eq!(
+            options.binds,
+            vec![
+                pr_cli::launch::BindKind::Proc,
+                pr_cli::launch::BindKind::Shm
+            ]
+        );
+        assert!(options.sysvipc);
+        assert!(options.user_root);
+        assert_eq!(options.args, vec!["-c".to_string(), "echo hi".to_string()]);
+    }
+
+    #[test]
+    fn launch_defaults_and_refusals() {
+        let options = launch_args(&["box"]).expect("parse launch").options();
+        assert!(!options.sysvipc && !options.user_root && options.args.is_empty());
+        assert!(launch_args(&["box", "echo"]).is_err());
+        assert!(launch_args(&["box", "--user", "nobody"]).is_err());
+        assert!(launch_args(&["box", "--bind", "/data"]).is_err());
+        assert!(launch_args(&["box", "--bind", "dev-basic"]).is_ok());
+    }
+
+    #[test]
+    fn launch_is_hidden_from_help() {
+        use clap::CommandFactory;
+        let help = Cli::command().render_help().to_string();
+        assert!(help.contains("inspect-install"), "{}", help);
+        assert!(!help.contains("launch"), "{}", help);
     }
 
     #[test]

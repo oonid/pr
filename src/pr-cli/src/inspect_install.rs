@@ -12,16 +12,16 @@ use crate::shared::{get_installed_rootfs_dir, get_oci_containers_dir, is_valid_c
 
 const SCHEMA: u32 = 1;
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Source {
+pub(crate) enum Source {
     Legacy,
     Oci,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum State {
+pub(crate) enum State {
     Ready,
     Busy,
     Interrupted,
@@ -38,11 +38,11 @@ impl From<PendingInstall> for State {
 }
 
 #[derive(Serialize)]
-struct Inspection<'a> {
+pub(crate) struct Inspection<'a> {
     schema: u32,
     alias: &'a str,
-    state: State,
-    source: Option<Source>,
+    pub(crate) state: State,
+    pub(crate) source: Option<Source>,
     reference: Option<String>,
     architecture: Option<String>,
     provenance: Option<OciInstallProvenance>,
@@ -84,7 +84,7 @@ pub fn command_inspect_install(alias: &str) -> bool {
     }
 }
 
-fn inspect_alias(alias: &str) -> io::Result<Inspection<'_>> {
+pub(crate) fn inspect_alias(alias: &str) -> io::Result<Inspection<'_>> {
     let legacy = inspect_layout(
         alias,
         Path::new(&get_installed_rootfs_dir()),
