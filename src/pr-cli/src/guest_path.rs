@@ -50,12 +50,12 @@ pub fn resolve(rootfs: &Path, guest: &str) -> Result<Resolved, ResolveError> {
             }
             let target = fs::read_link(&host).map_err(|_| ResolveError::NotFound)?;
             if let Some(store) = l2s_store(rootfs, &target)? {
-                if !pending.is_empty() || !fs::symlink_metadata(&store).is_ok_and(|m| m.is_file()) {
+                if !pending.is_empty() {
                     return Err(ResolveError::NotFound);
                 }
                 return Ok(Resolved {
                     guest: guest_path(&done),
-                    host: store,
+                    host: store_file(rootfs, store, &mut links)?,
                 });
             }
             done.pop();
@@ -71,6 +71,25 @@ pub fn resolve(rootfs: &Path, guest: &str) -> Result<Resolved, ResolveError> {
         guest: guest_path(&done),
         host: host_path(rootfs, &done),
     })
+}
+
+fn store_file(
+    rootfs: &Path,
+    mut store: PathBuf,
+    links: &mut usize,
+) -> Result<PathBuf, ResolveError> {
+    loop {
+        let metadata = fs::symlink_metadata(&store).map_err(|_| ResolveError::NotFound)?;
+        if metadata.is_file() {
+            return Ok(store);
+        }
+        *links += 1;
+        if *links > MAX_LINKS {
+            return Err(ResolveError::Loop);
+        }
+        let target = fs::read_link(&store).map_err(|_| ResolveError::NotFound)?;
+        store = l2s_store(rootfs, &target)?.ok_or(ResolveError::NotFound)?;
+    }
 }
 
 fn parts(path: &Path) -> Vec<OsString> {
@@ -422,6 +441,67 @@ pub(crate) mod tests {
                 host: store,
             })
         );
+    }
+
+    fn store_pair(rootfs: &Path, intermediate_target: &str) -> PathBuf {
+        put(rootfs, "/.l2s/.l2s.[0001.0002", b"x", 0o755);
+        link(rootfs, "/.l2s/.l2s.[0001", intermediate_target);
+        let intermediate = rootfs.join(".l2s/.l2s.[0001");
+        link(rootfs, "/bin/printf", intermediate.to_str().expect("utf-8"));
+        rootfs.join(".l2s/.l2s.[0001.0002")
+    }
+
+    #[test]
+    fn an_l2s_link_through_its_intermediate_resolves_to_the_data_file() {
+        let rootfs = temp_rootfs("gp-l2s-pair");
+        let data = rootfs.join(".l2s/.l2s.[0001.0002");
+        let data = store_pair(&rootfs, data.to_str().expect("utf-8"));
+        let resolved = resolve(&rootfs, "/bin/printf");
+        cleanup(&rootfs);
+        assert_eq!(
+            resolved,
+            Ok(Resolved {
+                guest: "/bin/printf".to_string(),
+                host: data,
+            })
+        );
+    }
+
+    #[test]
+    fn an_intermediate_under_another_spelling_of_the_rootfs_is_reported() {
+        let rootfs = temp_rootfs("gp-l2s-pair-spelling");
+        let target =
+            "/data/user/0/pkg/files/usr/var/lib/pr/containers/box/rootfs/.l2s/.l2s.[0001.0002";
+        store_pair(&rootfs, target);
+        let resolved = resolve(&rootfs, "/bin/printf");
+        cleanup(&rootfs);
+        assert_eq!(
+            resolved,
+            Err(ResolveError::LinkSpelling {
+                target: target.to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn an_intermediate_pointing_out_of_the_store_is_not_found() {
+        let rootfs = temp_rootfs("gp-l2s-pair-out");
+        put(&rootfs, "/etc/passwd", b"x", 0o755);
+        let outside = rootfs.join("etc/passwd");
+        store_pair(&rootfs, outside.to_str().expect("utf-8"));
+        let resolved = resolve(&rootfs, "/bin/printf");
+        cleanup(&rootfs);
+        assert_eq!(resolved, Err(ResolveError::NotFound));
+    }
+
+    #[test]
+    fn intermediates_that_loop_are_reported() {
+        let rootfs = temp_rootfs("gp-l2s-pair-loop");
+        let intermediate = rootfs.join(".l2s/.l2s.[0001");
+        store_pair(&rootfs, intermediate.to_str().expect("utf-8"));
+        let resolved = resolve(&rootfs, "/bin/printf");
+        cleanup(&rootfs);
+        assert_eq!(resolved, Err(ResolveError::Loop));
     }
 
     #[test]
