@@ -7,8 +7,8 @@ confirmed 2026-12-13). One branch per step from `explore/container-engine`, each
 |------|--------|--------|
 | 1. Keep the image config at install (§3) | `m2/config` | Done: PR #85 |
 | 2. Launch plan, validation, resolver, `launch --plan` (§4–§6, §8, §9) | `m2/plan` | Done: PR #86 |
-| 3. proot `--guest-env-fd`; launch starts proot (§7) | `m2/guest-env` | In review (device check in step 4) |
-| 4. Device acceptance test and request (§11) | `m2/device` | Not started |
+| 3. proot `--guest-env-fd`; launch starts proot (§7) | `m2/guest-env` | Done: PR #87 (device check in step 4) |
+| 4. Device acceptance test and request (§11) | `m2/device` | In progress: request 012 |
 
 ## Step 1: config kept at install
 
@@ -84,3 +84,23 @@ records its arguments, environment and the descriptor's bytes; they failed first
 Two more tests came after the code (a 100 KiB environment through the pipe; `resolv.conf`
 refreshed on start, untouched by `--plan`). A hand mutation check of 10 mutants over the start
 path: all killed (dropping the pipe-size check hangs the large-environment test).
+
+## Step 4: device acceptance
+
+`M2Test` (`android/proot-engine/src/androidTest/.../m2/`) reuses `A1Harness` and A1's pinned
+fixtures, with its own work directory (`files/m2`), and runs `libpr-cli.so launch` from the test
+APK's process. `scripts/explore/m2.sh` is `a1.sh` with M2's class, methods and work directory.
+Each method fails on its gate:
+
+| Method | Runs | Passes when |
+|--------|------|-------------|
+| `busybox` | `printf %s ok`, `false`, the image's default command (`sh`, stdin `/dev/null`) | `ok`/0, 1, 0; the plan's argv is `["sh"]`; nothing left running |
+| `environment` | `env` with `--env M2_SET=yes --env M2_EMPTY=`, directly and under `sh -c` | the guest's environment is exactly the plan's `env`; no `PROOT_*`, `APP_*`, `ANDROID_*` or `TMPDIR` in either |
+| `failures` | missing cwd, missing program (path and PATH), file without exec bit, ELF with a missing interpreter, x86-64 ELF, a link spelled `/data/user/0` or `/data/data` (the other one), `LD_PRELOAD` and `PROOT_LOADER` in `--env`, `User 1000` (config edited in a second BusyBox), absent alias, `--json` | each its code and exit (125/126/127), stdout empty, no proot started; `--user root` runs the `User 1000` copy |
+| `exposure` | A1's marker script under no binds, each kind alone, and all of `dev proc shm sys` | exit 0 and no marker read |
+| `python` | A1's Python check, `SystemExit(7)`, a nested `sh` from `subprocess`, the default command; `LD_LIBRARY_PATH` at an empty `libc.so.6`, then at a missing directory | A1's stdout, 7, `nested`, 0; the empty `libc.so.6` breaks the start (the loader sees the variable), the missing directory does not |
+| `nginx` | the image's entrypoint (`/docker-entrypoint.sh nginx …`) with `--bind dev-basic` (the entrypoint writes to `/dev/null`), listening on 127.0.0.1:8082 | `GET /` 200 within 10 s, SIGQUIT to the master ends it with exit 0, no survivors; the plan's `stop_signal` is `SIGQUIT` |
+| `distroless` | A1's distroless check with `--bind proc`, as the image says (`User 65532`), then with `--user root` | `USER_UNSUPPORTED`/125 first; then argv `/usr/bin/python3.11 -c …`, cwd `/home/nonroot`, A1's stdout, exit 0 |
+
+The regression half of §11 is the app's Test on Alpine and Ubuntu with an app built from this
+branch (new `libproot.so`), against the 91/91 baseline.

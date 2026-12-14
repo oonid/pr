@@ -3,10 +3,11 @@ set -u
 
 PKG=id.or.oo.pr.engine.test
 RUNNER=$PKG/androidx.test.runner.AndroidJUnitRunner
-CLASS=id.or.oo.pr.engine.a1.A1Test
+CLASS=${EXPLORE_CLASS:-id.or.oo.pr.engine.a1.A1Test}
 HERE=$(cd "$(dirname "$0")/../.." && pwd)
 APK="$HERE/android/proot-engine/build/outputs/apk/androidTest/debug/proot-engine-debug-androidTest.apk"
-METHODS="exposure busybox scratch python distroless nginx redis postgres privdrop hardlinks"
+METHODS=${EXPLORE_METHODS:-"exposure busybox scratch python distroless nginx redis postgres privdrop hardlinks"}
+WORK=${EXPLORE_WORK:-a1}
 OUT=${1:-}
 if [ -z "$OUT" ]; then
     echo "usage: scripts/explore/a1.sh <output-dir> [facts|badging|install|<method>|collect|processes|uninstall ...]" >&2
@@ -57,7 +58,7 @@ run_badging() {
 run_install() {
     step "install" adb install -r -t "$APK"
     step "target sdk on device" sh -c "adb shell dumpsys package $PKG | grep -E 'targetSdk|versionName' | head -n 4"
-    step "clear results" as_test rm -f files/a1/results.jsonl
+    step "clear results" as_test rm -f files/$WORK/results.jsonl
 }
 
 run_method() {
@@ -67,9 +68,9 @@ run_method() {
 }
 
 run_collect() {
-    step "results.jsonl" as_test cat files/a1/results.jsonl
-    as_test cat files/a1/results.jsonl >"$OUT/results.jsonl"
-    step "files" as_test ls -la files/a1 files/usr/var/lib/pr/containers
+    step "results.jsonl" as_test cat files/$WORK/results.jsonl
+    as_test cat files/$WORK/results.jsonl >"$OUT/results.jsonl"
+    step "files" as_test ls -la files/$WORK files/usr/var/lib/pr/containers
     step "space" as_test du -sh files/usr cache
 }
 
