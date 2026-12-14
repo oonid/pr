@@ -111,7 +111,7 @@ fn update_etc_environment(rootfs: &str) {
     );
 }
 
-fn refresh_resolv_conf(rootfs: &Path) {
+pub(crate) fn refresh_resolv_conf(rootfs: &Path) {
     let Ok(path) = crate::oci::resolve_in_root(rootfs, Path::new("etc/resolv.conf"), false) else {
         return;
     };
