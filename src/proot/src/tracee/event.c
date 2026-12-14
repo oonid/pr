@@ -101,7 +101,10 @@ int launch_process(Tracee *tracee, char *const argv[])
 		 * guest rootfs.  Note: Valgrind can't handle execve(2) on
 		 * "foreign" binaries (ENOEXEC) but can handle execvp(3) on such
 		 * binaries.  */
-		execvp(tracee->exe, argv[0] != NULL ? argv : default_argv);
+		if (tracee->guest_env != NULL)
+			execve(tracee->exe, argv[0] != NULL ? argv : default_argv, tracee->guest_env);
+		else
+			execvp(tracee->exe, argv[0] != NULL ? argv : default_argv);
 		return -errno;
 
 	default: /* parent */

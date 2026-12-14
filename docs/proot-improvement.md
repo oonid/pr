@@ -1026,3 +1026,18 @@ pr-cli always passes; the flag is not inherited by children) now sets
 `last_exit_status = 128 + WTERMSIG` when a signal ends it, as a shell reports it. The other
 tracees, which `kill_all_tracees()` then SIGKILLs, do not change it, so a clean exit with
 processes left behind stays 0. The `exit` suite (integration-tests.md) covers the four cases.
+
+## 37. A separate environment for the started program (`--guest-env-fd`)
+
+Upstream proot, Termux's and ours started the first program with `execvp`, so it inherited
+proot's own environment: the `PROOT_*` settings (`PROOT_LOADER`, `PROOT_TMP_DIR`,
+`PROOT_L2S_DIR`, `PROOT_NO_SECCOMP`) reached the guest, and a caller had to mix guest variables
+into proot's environment (container engine A1, `docs/plans/container-engine-a1.md`).
+
+`--guest-env-fd=<fd>` (`cli/proot.c`) reads NUL-terminated `NAME=VALUE` entries from the
+descriptor while options are parsed, at most 256 KiB, the last one ending with NUL, and closes
+it. `launch_process()` (`tracee/event.c`) then starts the program with
+`execve(tracee->exe, argv, tracee->guest_env)`. proot keeps its own environment and reads its
+settings from it, as before; the loader only steps over the environment block on the stack.
+Without the option the program still inherits proot's environment, so `pr-cli login` is
+unchanged. `pr-cli launch` uses it (`docs/plans/container-engine-m2.md`, step 3).
