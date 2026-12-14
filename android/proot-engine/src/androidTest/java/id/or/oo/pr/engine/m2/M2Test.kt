@@ -89,12 +89,12 @@ class M2Test {
     @Test
     fun environment() {
         harness.install(BUSYBOX)
-        val options = listOf("--env", "M2_SET=yes", "--env", "M2_EMPTY=")
+        val options = listOf("--env", "M2_SET=yes", "--env", "M2_EMPTY=", "--env", "LD_LIBRARY_PATH=/m2-lib")
         val planned = plan("environment", BUSYBOX.alias, options, listOf("env"))
         val direct = launch("environment", BUSYBOX.alias, options, listOf("env"))
         val nested = launch("environment-nested", BUSYBOX.alias, options, listOf("sh", "-c", "exec /bin/busybox env"))
         val expected = strings(planned, "env")
-        assertTrue(expected.toString(), expected.contains("M2_SET=yes") && expected.contains("M2_EMPTY=") && expected.contains("PWD=/"))
+        assertTrue(expected.toString(), expected.contains("M2_SET=yes") && expected.contains("M2_EMPTY=") && expected.contains("LD_LIBRARY_PATH=/m2-lib") && expected.contains("PWD=/"))
         assertEquals(Outcome.Exited(0), direct.outcome)
         assertEquals(expected.sorted(), direct.stdout.lines().filter { it.isNotEmpty() }.sorted())
         assertEquals(Outcome.Exited(0), nested.outcome)
@@ -207,6 +207,13 @@ class M2Test {
         File(lib, "libc.so.6").writeBytes(ByteArray(0))
         val broken = launch("python-ld-library-path", PYTHON.alias, listOf("--env", "LD_LIBRARY_PATH=/tmp/m2-lib"), listOf("python3", "-c", "pass"))
         val unused = launch("python-ld-library-path", PYTHON.alias, listOf("--env", "LD_LIBRARY_PATH=/tmp/m2-none"), listOf("python3", "-c", "pass"))
+        launch(
+            "python-ld-library-path-probe", PYTHON.alias,
+            listOf("--bind", "proc", "--env", "LD_LIBRARY_PATH=/tmp/m2-lib"),
+            listOf("python3", "-c", LOADER_PROBE),
+        ) { ran ->
+            ran.stdout.lines().filter { it.contains('=') }.associate { it.substringBefore('=') to it.substringAfter('=') }
+        }
         lib.deleteRecursively()
 
         assertEquals(Outcome.Exited(0), check.outcome)
@@ -290,6 +297,17 @@ class M2Test {
         private val PYTHON = A1Test.PYTHON
         private val NGINX = A1Test.NGINX
         private val DISTROLESS = A1Test.DISTROLESS
+
+        private val LOADER_PROBE = listOf(
+            "import os,struct",
+            "a=open('/proc/self/auxv','rb').read()",
+            "v=dict(struct.unpack_from('QQ',a,i) for i in range(0,len(a)-15,16))",
+            "e=open('/proc/self/environ','rb').read().split(b'\\0')",
+            "print('os_environ='+str(os.environ.get('LD_LIBRARY_PATH')))",
+            "print('proc_environ='+str([x.decode() for x in e if x.startswith(b'LD_LIBRARY_PATH=')]))",
+            "print('at_secure='+str(v.get(23)))",
+            "print('libc='+str(sorted({l.split()[-1] for l in open('/proc/self/maps') if 'libc.so' in l})))",
+        ).joinToString("\n")
 
         private val NGINX_CONF = """
             worker_processes 1;
