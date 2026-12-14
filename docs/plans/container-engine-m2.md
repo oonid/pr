@@ -104,3 +104,37 @@ Each method fails on its gate:
 
 The regression half of §11 is the app's Test on Alpine and Ubuntu with an app built from this
 branch (new `libproot.so`), against the 91/91 baseline.
+
+### Request 012 (2026-12-14, commit `3be4841`)
+
+Android 17, arm64, the test APK in the app context (`untrusted_app`, `Seccomp: 2`).
+
+| Method | Result |
+|--------|--------|
+| `busybox`, `environment`, `exposure` | **fail**: every BusyBox program exits 127 `EXECUTABLE_NOT_FOUND` before proot starts (cause below); `environment` and `exposure` never reached the guest |
+| `failures` | every typed failure as planned (`CWD_NOT_FOUND`, `EXECUTABLE_NOT_FOUND` ×2, `NOT_EXECUTABLE`, `INTERPRETER_NOT_FOUND`, `WRONG_ARCHITECTURE` 62 vs 183, `LINK_SPELLING`, `ENV_RESERVED` ×2, `USER_UNSUPPORTED`, `CONTAINER_NOT_FOUND`); the method fails at `--user root printf`, a BusyBox program |
+| `python` | A1's stdout, 7, nested `sh`, the default command: pass. **fail**: `LD_LIBRARY_PATH` at an empty `libc.so.6` still exits 0 |
+| `nginx` | **pass**: through the entrypoint with `dev-basic`, 200, SIGQUIT, exit 0, no survivors |
+| `distroless` | **pass**: `USER_UNSUPPORTED` as the image says; with `--user root` A1's stdout, exit 0 |
+
+The app's Test with this commit's app (new `libproot.so`): **91/91 on Alpine and Ubuntu 26.04**,
+no regression.
+
+**BusyBox: the resolver did not know install's store layout.** pr-cli's install stores a hard
+link in two levels: each name is a symlink to `<rootfs>/.l2s/.l2s.<name>0001`, which is itself a
+symlink to the data file `.l2s.<name>0001.0002`. The resolver took the first store entry for the
+data and required a regular file, so every hard-linked program was "not found", the first name
+included. Its unit test had modelled a one-level store. Fixed in `guest_path::resolve`: store
+entries are followed while each target is in this container's store (another spelling is
+`LINK_SPELLING`, anything else `NOT_FOUND`), counted against the link limit. A new install test
+extracts a tarball with a hard link and resolves both names to the data file; it fails with the
+old resolver exactly as the device did. Python, nginx and distroless were unaffected: their
+programs are not hard links.
+
+**`LD_LIBRARY_PATH`: open.** The plan keeps it and the guest gets the plan's env (Python printed
+`LANG` from the image's `Env`, which only the descriptor carries), and glibc fails with "file too
+short" on an empty `libc.so.6` in it (checked on a host with glibc 2.36). So either the variable
+does not reach the guest's loader or the loader ignores it (secure mode, `AT_SECURE`). The rerun
+records a probe: the variable in `os.environ` and in `/proc/self/environ`, `AT_SECURE` from
+`/proc/self/auxv`, and the mapped `libc`; `environment` also passes `LD_LIBRARY_PATH` to
+BusyBox's `env`.
