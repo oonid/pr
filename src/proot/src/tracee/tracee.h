@@ -98,6 +98,8 @@ typedef struct tracee {
 	 * of all tracees. */
 	bool killall_on_exit;
 
+	char **guest_env;
+
 	/* Parent of this tracee, NULL if none.  */
 	struct tracee *parent;
 
