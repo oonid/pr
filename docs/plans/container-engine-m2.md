@@ -98,9 +98,9 @@ Each method fails on its gate:
 | `environment` | `env` with `--env M2_SET=yes --env M2_EMPTY=`, directly and under `sh -c` | the guest's environment is exactly the plan's `env`; no `PROOT_*`, `APP_*`, `ANDROID_*` or `TMPDIR` in either |
 | `failures` | missing cwd, missing program (path and PATH), file without exec bit, ELF with a missing interpreter, x86-64 ELF, a link spelled `/data/user/0` or `/data/data` (the other one), `LD_PRELOAD` and `PROOT_LOADER` in `--env`, `User 1000` (config edited in a second BusyBox), absent alias, `--json` | each its code and exit (125/126/127), stdout empty, no proot started; `--user root` runs the `User 1000` copy |
 | `exposure` | A1's marker script under no binds, each kind alone, and all of `dev proc shm sys` | exit 0 and no marker read |
-| `python` | A1's Python check, `SystemExit(7)`, a nested `sh` from `subprocess`, the default command; `LD_LIBRARY_PATH` at an empty `libc.so.6`, then at a missing directory | A1's stdout, 7, `nested`, 0; the empty `libc.so.6` breaks the start (the loader sees the variable), the missing directory does not |
+| `python` | A1's Python check, `SystemExit(7)`, a nested `sh` from `subprocess`, the default command; `LD_LIBRARY_PATH` at an empty copy of the image's `libpython3.*.so.1.0`, then at a missing directory | A1's stdout, 7, `nested`, 0; the empty `libpython` breaks the start (musl's loader sees the variable), the missing directory does not |
 | `nginx` | the image's entrypoint (`/docker-entrypoint.sh nginx …`) with `--bind dev-basic` (the entrypoint writes to `/dev/null`), listening on 127.0.0.1:8082 | `GET /` 200 within 10 s, SIGQUIT to the master ends it with exit 0, no survivors; the plan's `stop_signal` is `SIGQUIT` |
-| `distroless` | A1's distroless check with `--bind proc`, as the image says (`User 65532`), then with `--user root` | `USER_UNSUPPORTED`/125 first; then argv `/usr/bin/python3.11 -c …`, cwd `/home/nonroot`, A1's stdout, exit 0 |
+| `distroless` | A1's distroless check with `--bind proc`, as the image says (`User 65532`), then with `--user root`, then with `LD_LIBRARY_PATH` at an empty `libc.so.6` | `USER_UNSUPPORTED`/125 first; then argv `/usr/bin/python3.11 -c …`, cwd `/home/nonroot`, A1's stdout, exit 0; the empty `libc.so.6` breaks the start (glibc's loader sees the variable) |
 
 The regression half of §11 is the app's Test on Alpine and Ubuntu with an app built from this
 branch (new `libproot.so`), against the 91/91 baseline.
@@ -131,10 +131,26 @@ extracts a tarball with a hard link and resolves both names to the data file; it
 old resolver exactly as the device did. Python, nginx and distroless were unaffected: their
 programs are not hard links.
 
-**`LD_LIBRARY_PATH`: open.** The plan keeps it and the guest gets the plan's env (Python printed
+**`LD_LIBRARY_PATH`: open at 012 (answered by 013 below).** The plan keeps it and the guest gets the plan's env (Python printed
 `LANG` from the image's `Env`, which only the descriptor carries), and glibc fails with "file too
 short" on an empty `libc.so.6` in it (checked on a host with glibc 2.36). So either the variable
 does not reach the guest's loader or the loader ignores it (secure mode, `AT_SECURE`). The rerun
 records a probe: the variable in `os.environ` and in `/proc/self/environ`, `AT_SECURE` from
 `/proc/self/auxv`, and the mapped `libc`; `environment` also passes `LD_LIBRARY_PATH` to
 BusyBox's `env`.
+
+### Request 013 (2026-12-14, commit `d78ed49`)
+
+The resolver fix works: `busybox`, `environment`, `failures`, `exposure`, `nginx` and
+`distroless` pass (6/7). `environment`: the guest's `env`, directly and under `sh -c`, is exactly
+the plan's env (`PATH`, `HOME`, the `--env` entries including `LD_LIBRARY_PATH=/m2-lib`, `PWD`),
+with no `PROOT_*`, `APP_*`, `ANDROID_*` or `TMPDIR`: the guest-only environment works on the
+device, red in A1 and green here. `exposure`: no marker read under any kind or all of them.
+
+`python` failed only at its `LD_LIBRARY_PATH` check, and the check was wrong: the pinned Python
+image is Alpine (musl), whose loader is its C library and never looks up `libc.so.6`. The probe
+showed the variable delivered and honoured as far as the environment goes: in `os.environ` and
+`/proc/self/environ`, `AT_SECURE` 0, no `libc.so*` mapped (musl's is `ld-musl-aarch64.so.1`).
+The check now breaks a library each loader really loads: `libpython3.*.so.1.0` for Python (musl
+searches `LD_LIBRARY_PATH` before the run path) and `libc.so.6` for distroless (glibc). The probe
+is gone.
