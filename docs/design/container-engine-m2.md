@@ -1,7 +1,7 @@
 # Design Spec: M2, structured foreground launch
 
 **Date:** 2026-12-13
-**Branch:** `design/m2`, from `explore/container-engine` at `016cb72` (contains `main` up to `863c117`)
+**Branch:** `design/m2`, from `explore/container-engine` at `231180a` (contains `main` up to `1493b8b`)
 **Inputs:** [exploration report](../container-engine-exploration.md) §8.3, §8.4, §9.3, §10.1, §10.2,
 §10.4 and §13; [A1 plan and outcome](../plans/container-engine-a1.md); [M0 results](../plans/container-engine-m0.md).
 

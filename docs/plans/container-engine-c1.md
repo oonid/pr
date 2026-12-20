@@ -88,7 +88,7 @@ Journal events:
 
 ## Results
 
-### Request 015 (2026-12-20, Android 17, SDK 37, commit `bd92323`)
+### Request 015 (2026-12-20, Android 17, SDK 37, commit `7822583`)
 
 Steps 1–9 ran, the six adb cycles and the two manual ones; every cycle took 99–101 s and left
 no process behind. The journal has 1,033 lines. The app `id.or.oo.pr` was not touched. The
@@ -147,7 +147,7 @@ What it left open:
   new `background` path stops the service and presses Home, and every snapshot now reads the
   app's `cgroup.freeze`.
 
-### Request 016 (2026-12-20, same phone and boot, commit `d3cab07`)
+### Request 016 (2026-12-20, same phone and boot, commit `d0fd216`)
 
 Cycles `none`, `kill-guest` and `background`. Nothing left running after any cycle. The
 operator's result is `016-device-c1-rerun.result.md` (016 was already taken by another

@@ -105,7 +105,7 @@ Each method fails on its gate:
 The regression half of §11 is the app's Test on Alpine and Ubuntu with an app built from this
 branch (new `libproot.so`), against the 91/91 baseline.
 
-### Request 012 (2026-12-14, commit `3be4841`)
+### Request 012 (2026-12-14, commit `45d0d75`)
 
 Android 17, arm64, the test APK in the app context (`untrusted_app`, `Seccomp: 2`).
 
@@ -139,7 +139,7 @@ records a probe: the variable in `os.environ` and in `/proc/self/environ`, `AT_S
 `/proc/self/auxv`, and the mapped `libc`; `environment` also passes `LD_LIBRARY_PATH` to
 BusyBox's `env`.
 
-### Request 013 (2026-12-14, commit `d78ed49`)
+### Request 013 (2026-12-14, commit `4945fe7`)
 
 The resolver fix works: `busybox`, `environment`, `failures`, `exposure`, `nginx` and
 `distroless` pass (6/7). `environment`: the guest's `env`, directly and under `sh -c`, is exactly
@@ -155,10 +155,10 @@ The check now breaks a library each loader really loads: `libpython3.*.so.1.0` f
 searches `LD_LIBRARY_PATH` before the run path) and `libc.so.6` for distroless (glibc). The probe
 is gone.
 
-### Request 014 (2026-12-14, commit `3bd0f35`): M2 accepted
+### Request 014 (2026-12-14, commit `9bc4d96`): M2 accepted
 
 All seven methods pass on the device (Android 17, arm64, app context), with the binaries of
-`d78ed49`. The new loader checks fail where they should: Python (musl) with `Error loading shared
+`4945fe7`. The new loader checks fail where they should: Python (musl) with `Error loading shared
 library libpython3.13.so.1.0: Exec format error`, distroless (glibc) with `libc.so.6: file too
 short`, both exit 127; with `LD_LIBRARY_PATH` at a missing directory Python exits 0.
 
@@ -174,4 +174,4 @@ short`, both exit 127; with `LD_LIBRARY_PATH` at a missing directory Python exit
 6. The app's Test, 91/91 on Alpine and Ubuntu 26.04, with the new `libproot.so` (012).
 
 Found on the way: the resolver did not follow install's two-level hard-link store (012, fixed in
-`d1801ad`). Open items stay as the design's §12.
+`c73555b`). Open items stay as the design's §12.

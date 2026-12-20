@@ -289,7 +289,7 @@ against the registries on 2026-12-12.
 
 ### Request 007 (2026-12-13)
 
-Commit `8f45ee5`, same phone as A0 (Samsung, Android 17 SDK 37, arm64, GKI 6.6, 4 KiB pages),
+Commit `2682da9`, same phone as A0 (Samsung, Android 17 SDK 37, arm64, GKI 6.6, 4 KiB pages),
 over `adb`. Test APK `id.or.oo.pr.engine.test`: `targetSdkVersion:'35'`, INTERNET and
 ACCESS_NETWORK_STATE, the three native executables extracted. Every result line carries
 `u:r:untrusted_app…` and `Seccomp: 2`: the app context, not run-as. 50 result lines; all
@@ -358,7 +358,7 @@ keys) and BusyBox's shell/direct match, both blocked by the hard-link failure.
 
 ### Request 008 (2026-12-13)
 
-Commit `b19c5ca`, same phone, app context in every line. Fixtures reused (every install
+Commit `6f9ea3b`, same phone, app context in every line. Fixtures reused (every install
 `skipped`); 67 result lines; all nine methods in 21 s; no process left. Python, nginx,
 scratch and distroless repeat 007's results.
 
@@ -396,7 +396,7 @@ program is a hard link, not only `--isolated` ones; issue #78 is updated accordi
 
 ### Request 009 (2026-12-13)
 
-Commit `7d8028d`, same phone, app context. `hardlinks` passed (1 test, 5 s); 14 result lines;
+Commit `36cc964`, same phone, app context. `hardlinks` passed (1 test, 5 s); 14 result lines;
 no process left.
 
 | Run | Result |
@@ -461,7 +461,7 @@ What M2's design takes from A1:
 
 ## #78 fixed on `main` (requests 010–011)
 
-PR #81 (`7834f7d`, `27609cf`, `863c117` on `main`, 2026-12-13) makes pr-cli's `get_prefix()`
+PR #81 (`d9a8554`, `be46cf3`, `1493b8b` on `main`, 2026-12-13) makes pr-cli's `get_prefix()`
 canonicalise `APP_PREFIX`, so the rootfs, `PROOT_L2S_DIR` and every L2S link it writes use
 the spelling proot resolves to.
 
