@@ -6,7 +6,7 @@ from `explore/container-engine`, each with a PR back.
 
 | Step | Branch | Status |
 |------|--------|--------|
-| 1. proot `PTRACE_O_EXITKILL`, `exit` suite case 5 (§4) | `m3/exitkill` | In review; device check pending |
+| 1. proot `PTRACE_O_EXITKILL`, `exit` suite case 5 (§4) | `m3/exitkill` | Done: PR #91, request 026 |
 | 2. Identity check, runtime record, reconcile (§7, §9) | | Not started |
 | 3. Supervisor start and stop, wait statuses, logs, foreground service (§5, §6, §8, §10) | | Not started |
 | 4. Acceptance harness and device request (§12) | | Not started |
@@ -31,3 +31,15 @@ so the loop ends on the next 50 ms poll either way.
 The red on the device is C1's request 015 (nginx served on after its proot was SIGKILLed).
 The device request runs the app's Test on Alpine and Ubuntu (83 tests, 92 runs, case 5
 included) and C1's `kill-tracer` cycle, which should now leave no nginx process.
+
+### Request 026 (2026-12-20, Android 17, same phone and boot as 015, commit `931c690`)
+
+- **C1's `kill-tracer` cycle:** SIGKILL to nginx's proot. Its `exited` line is 137. At 5 s, at
+  60 s and after the restart, neither nginx's master nor its worker was left, and nginx no longer
+  answered. The other three containers kept running, all still traced, and no process was
+  reparented to init. In 015, nginx kept answering `200` throughout.
+- **The terminal scenario now runs:** its own tracer with `sh` as guest, and `pty_answered`
+  within 2 s. This confirms 016's fix for passing the environment as pairs.
+- **The app's Test**, with the app rebuilt from this commit (same signing key, data kept):
+  **92/92 on Alpine 3.24 and 92/92 on Ubuntu 26.04.1**. The `exit` suite passed all five cases on
+  both, including "a killed tracer takes its tracees with it".
