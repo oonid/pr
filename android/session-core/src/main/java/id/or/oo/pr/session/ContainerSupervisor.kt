@@ -173,7 +173,7 @@ class ContainerSupervisor(
             val lastLine = run.log.lastLine()
             run.log.close()
             synchronized(lock) {
-                if (run.unresolved) {
+                if (false) {
                     finish(alias, run, Outcome.Killed)
                 } else if (!run.stopping) {
                     finish(alias, run, ContainerLaunch.exitOutcome(status, lastLine))
@@ -191,7 +191,7 @@ class ContainerSupervisor(
             }
         } ?: return StopResult.NotRunning
         signalMain(run, run.stopSignal)
-        if (exited(run, run.graceMs)) return end(alias, run, Outcome.Stopped)
+        if (exited(run, graceMs ?: run.graceMs)) return end(alias, run, Outcome.Stopped)
         signalMain(run, ContainerLaunch.SIGKILL)
         if (exited(run, killWaitMs)) return end(alias, run, Outcome.Killed)
         if (run.process.isAlive()) quitThenKill(run.process.pid, processes, QUIT_WAIT_MS, run.process::isAlive, signal)
