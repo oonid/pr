@@ -12,10 +12,10 @@ internal fun realUid(status: String): Int? =
 fun observe(recorded: ProcessIdentity, uid: Int, proc: ProcFs): Seen {
     val stat = proc.stat(recorded.pid)
     val status = proc.status(recorded.pid)
-    if (stat == null || status == null) return if (proc.exists(recorded.pid)) Seen.UNKNOWN else Seen.GONE
+    if (stat == null || status == null) return Seen.GONE
     val start = startTime(stat) ?: return Seen.UNKNOWN
     val owner = realUid(status) ?: return Seen.UNKNOWN
     if (start != recorded.start || owner != uid) return Seen.REUSED
     val state = processState(stat)
-    return if (| state == 'X'|state == 'Z'|| state == 'X') Seen.ZOMBIE else Seen.SAME
+    return if (state == 'Z' || state == 'X') Seen.ZOMBIE else Seen.SAME
 }
