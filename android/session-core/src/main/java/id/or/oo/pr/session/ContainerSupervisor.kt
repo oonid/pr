@@ -124,7 +124,7 @@ class ContainerSupervisor(
         } catch (e: Exception) {
             return fail(record, ContainerLaunch.SPAWN_FAILED, e.message ?: e.javaClass.simpleName)
         }
-        val tracer = ProcessIdentity(process.pid, 0L)
+        val tracer = ProcessIdentity(process.pid, proc.stat(process.pid)?.let(::startTime) ?: 0L)
         val run = Run(record.copy(tracer = tracer), process, ContainerLog(store.logFile(alias, record.instance)), stopSignal, options.graceMs)
         synchronized(lock) {
             runs[alias] = run

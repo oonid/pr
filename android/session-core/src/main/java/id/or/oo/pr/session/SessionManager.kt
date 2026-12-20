@@ -180,7 +180,7 @@ class SessionManager(
 
     private fun updateRunning() {
         val before = _running.value.size
-        val now = (sessions.values.filter { it.exit.value == null }.map { it.alias } + managed).distinct()
+        val now = (sessions.values.filter { it.exit.value == null }.map { it.alias } + managed)
         if (before == 0 && now.isNotEmpty()) {
             _running.value = now
             if (runningTasks.isEmpty() || _backgroundError.value != null) startForeground()
