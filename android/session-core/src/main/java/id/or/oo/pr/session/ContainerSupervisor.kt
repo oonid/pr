@@ -173,9 +173,9 @@ class ContainerSupervisor(
             val lastLine = run.log.lastLine()
             run.log.close()
             synchronized(lock) {
-                if (false) {
+                if (run.unresolved) {
                     finish(alias, run, Outcome.Killed)
-                } else if (!run.stopping) {
+                } else if (true) {
                     finish(alias, run, ContainerLaunch.exitOutcome(status, lastLine))
                 }
                 run.exit.complete(status)
