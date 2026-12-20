@@ -342,10 +342,7 @@ fn backup_with(
 
     let lock = match ContainerLock::shared(&container) {
         Err(e) if e == BUSY => {
-            msg_error(&format!(
-                "'{}' is busy: an install, removal, rename or restore is running; try again once it finishes.",
-                distro_name
-            ));
+            msg_error(&crate::lease::busy_message(distro_name));
             return Err(e);
         }
         locked => locked?,
@@ -877,6 +874,22 @@ fn resolved_target(path: &Path) -> std::io::Result<PathBuf> {
 pub fn command_copy(src: &str, dst: &str) -> Result<(), String> {
     let (src_dist, src_path) = parse_dist_path(src);
     let (dst_dist, dst_path) = parse_dist_path(dst);
+
+    let mut leases = Vec::new();
+    for dist in [src_dist.as_deref(), dst_dist.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        match crate::lease::Lease::take(dist) {
+            Ok(lease) => leases.push(lease),
+            Err(crate::lease::LeaseError::Busy) => {
+                msg_error(&crate::lease::busy_message(dist));
+                return Err("busy".to_string());
+            }
+            Err(crate::lease::LeaseError::Gone) => {}
+            Err(crate::lease::LeaseError::Failed(error)) => return Err(error),
+        }
+    }
 
     let src_full = resolve_path(src_dist.as_deref(), &src_path)?;
     let dst_rootfs = dst_dist.as_deref().map(container_rootfs).transpose()?;
@@ -1549,6 +1562,32 @@ mod tests {
     }
 
     #[test]
+    fn copy_refuses_a_container_held_exclusive_on_either_side() {
+        let env = TestPrefix::new("pr-cli-copy-busy");
+        let dir = env.containers().join("box");
+        fs::create_dir_all(dir.join("rootfs/etc")).expect("create etc");
+        fs::write(dir.join("rootfs/etc/motd"), b"hi").expect("write motd");
+        let out = env.base.join("out");
+        fs::create_dir_all(&out).expect("create out");
+        let held = ContainerLock::exclusive(&dir, "box")
+            .expect("exclusive")
+            .expect("held");
+
+        assert_eq!(
+            command_copy("box:/etc/motd", out.to_str().unwrap()),
+            Err("busy".to_string())
+        );
+        assert_eq!(
+            command_copy(out.to_str().unwrap(), "box:/srv"),
+            Err("busy".to_string())
+        );
+        assert!(!out.join("motd").exists());
+
+        drop(held);
+        assert_eq!(command_copy("box:/etc/motd", out.to_str().unwrap()), Ok(()));
+    }
+
+    #[test]
     fn copy_keeps_the_name_the_user_gave() {
         let env = TestPrefix::new("pr-cli-copy-user-name");
         let rootfs = env.containers().join("box/rootfs");
@@ -1974,7 +2013,7 @@ mod tests {
             let backup = hold_lock(&dir, libc::LOCK_SH);
             assert_eq!(
                 command_remove(name, false),
-                Err("backup running".to_string()),
+                Err("in use".to_string()),
                 "{}",
                 name
             );
@@ -2106,7 +2145,7 @@ mod tests {
 
         assert_eq!(
             command_rename("mydistro", "moved"),
-            Err("backup running".to_string())
+            Err("in use".to_string())
         );
 
         drop(backup);
@@ -2127,7 +2166,7 @@ mod tests {
 
         assert_eq!(
             command_restore(output.to_str().unwrap()),
-            Err("backup running".to_string())
+            Err("in use".to_string())
         );
 
         drop(backup);
