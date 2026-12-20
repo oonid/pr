@@ -63,6 +63,17 @@ class ContainerLogTest {
     }
 
     @Test
+    fun aFirstWriteOverTheLimitKeepsThePreviousRotation() {
+        val file = File(folder.root, "a.log")
+        File(folder.root, "a.log.1").writeText("old\n")
+        val log = ContainerLog(file, limit = 10)
+        log.write("0123456789ab\n")
+        log.close()
+        assertEquals("old\n", File(folder.root, "a.log.1").readText())
+        assertEquals("0123456789ab\n", file.readText())
+    }
+
+    @Test
     fun theTailKeepsTheLastBytes() {
         val log = ContainerLog(File(folder.root, "a.log"), tailLimit = 4)
         log.write("abcdef")

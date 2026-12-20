@@ -43,6 +43,14 @@ class ContainerLaunchTest {
     }
 
     @Test
+    fun theLastJsonLineIsTheAnswer() {
+        assertEquals(
+            LaunchPlan.Ready("/bin/srv", null),
+            ContainerLaunch.parsePlan("${error("EARLIER", "noise")}\n${plan("/bin/srv", null)}"),
+        )
+    }
+
+    @Test
     fun aPlanErrorCarriesPrCliCode() {
         assertEquals(
             LaunchPlan.Error("CONTAINER_NOT_FOUND", "no box"),
