@@ -163,7 +163,7 @@ class SessionManager(
 
     fun endAll() {
         synchronized(lock) { sessions.values.toList() }.forEach { it.end() }
-        onEndAll()
+
     }
 
     private fun onEnded(session: ManagedSession) {
@@ -180,7 +180,7 @@ class SessionManager(
 
     private fun updateRunning() {
         val before = _running.value.size
-        val now = (sessions.values.filter { it.exit.value == null }.map { it.alias } + managed)
+        val now = (sessions.values.filter { it.exit.value == null }.map { it.alias } + managed).distinct()
         if (before == 0 && now.isNotEmpty()) {
             _running.value = now
             if (runningTasks.isEmpty() || _backgroundError.value != null) startForeground()
