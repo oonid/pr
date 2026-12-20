@@ -1060,3 +1060,18 @@ is emulated (`ptrace/ptrace.c` keeps its options in `as_ptracee.options`) and ne
 kernel, so a guest cannot clear the option. proot's orderly exit is unchanged: it still waits
 for, or with `--kill-on-exit` kills, the remaining tracees itself. The `exit` suite's fifth case
 covers it.
+
+## 39. A descriptor kept in proot only (`--lease-fd`)
+
+pr-cli holds a container's directory lock (`flock`, shared) for as long as a session or a
+container runs, so `remove`, `reset`, `rename` and `restore` refuse a container in use
+(`docs/design/container-engine-m3b.md`). `login` and `launch` exec proot, so the lock has to
+cross that exec without reaching the guest: a descriptor without close-on-exec stays open in
+proot, but also in the first tracee and everything it starts.
+
+`--lease-fd=<fd>` (`cli/proot.c`) checks that the descriptor is open and sets `FD_CLOEXEC` on
+it while options are parsed. `launch_process()` (`tracee/event.c`) starts the first tracee with
+fork and execve, so the descriptor closes in the tracee at that execve and stays open in proot,
+which never execs again. The option may be repeated. Nothing else reads the descriptor; a lock
+held through it is released when proot exits, and `PTRACE_O_EXITKILL` (§38) ends the tracees at
+the same moment. The `exit` suite's sixth and seventh cases cover it.

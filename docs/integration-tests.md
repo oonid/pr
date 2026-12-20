@@ -83,7 +83,7 @@ container removes it, once the killed Test's pid is no longer alive. Each contai
 | fakeroot | 8 | `geteuid() == 0` | fake_id0 chown and utimensat errors and owner mapping; seccomp `linkat` fallback |
 | syscalls | 6 | always | `openat2`, `fchmodat2` and `setxattrat` return ENOSYS (the first two also leave the file unchanged); `epoll_pwait2` above the syscall table still works; `renameat2` with `RENAME_NOREPLACE` never overwrites (EEXIST expected; ENOSYS accepted only as the safe answer); `faccessat2` with `AT_SYMLINK_NOFOLLOW` on a dangling symlink is 0 or ENOSYS, never ENOENT |
 | hardlink | 10 | always | link2symlink store in `/.l2s`: a basename with 9999 groups gives `EMLINK` and keeps the source; a stale data name is never overwritten; the 1000th group gets its own data; a link onto an existing name gives `EEXIST` and leaves the source a regular file; a failed `RENAME_NOREPLACE` keeps the count, a rename over a hard link drops one name, and unlinking the last name removes the data; renaming a hard link onto itself keeps the count; hard-linking a symlink copies the symlink and adds nothing to the store; `RENAME_EXCHANGE` keeps the count |
-| exit | 5 | always (run by pr-cli) | proot's exit status: a normal exit, a program killed by SIGKILL or SIGTERM, processes left behind; and a SIGKILLed proot takes its tracees with it |
+| exit | 7 | always (run by pr-cli) | proot's exit status: a normal exit, a program killed by SIGKILL or SIGTERM, processes left behind; a SIGKILLed proot takes its tracees with it; the run lease stays in proot and is released with it |
 
 ### Suite Details
 
@@ -267,7 +267,7 @@ everything afterwards.
 
 ---
 
-#### exit (5 tests, run by pr-cli)
+#### exit (7 tests, run by pr-cli)
 
 pr-cli starts proot with `/bin/sh -c '<case>'` and checks proot's exit status:
 
@@ -279,7 +279,12 @@ pr-cli starts proot with `/bin/sh -c '<case>'` and checks proot's exit status:
 5. **a killed tracer takes its tracees with it**: proot runs `sleep 30 & exec sleep 31`; pr-cli
    finds both by `TracerPid`, SIGKILLs proot, and expects both gone (or zombies) within 2 s. Before
    `PTRACE_O_EXITKILL` (proot-improvement §38) they kept running under init; pr-cli then kills them
-   so the case leaves nothing behind.
+. **the guest does not inherit the lease**: pr-cli locks a scratch directory in the proot cache
+   (`pr-lease-<pid>`) shared and starts `sleep 30 & exec sleep 31` with `--lease-fd`; proot's
+   `/proc/<pid>/fd` must hold the directory and no tracee's may. Without `--lease-fd`
+   (proot-improvement §39) the guest inherits the descriptor.
+7. **a killed tracer releases the lease**: in the same run, an exclusive lock on the directory fails
+   while proot runs and succeeds within 2 s of SIGKILL to proot.
 
 Before proot took a signal into its exit status (proot-improvement §36), cases 2 and 3 gave 255, or
 the code of whatever process had last exited normally.
