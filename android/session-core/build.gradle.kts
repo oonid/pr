@@ -50,5 +50,6 @@ dependencies {
     implementation("androidx.compose.ui:ui-graphics")
 
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
     testFixturesImplementation("junit:junit:4.13.2")
 }

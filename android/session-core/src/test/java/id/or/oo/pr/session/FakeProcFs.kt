@@ -12,6 +12,8 @@ class FakeProcFs(private val childrenFiles: Boolean) : ProcFs {
         val statReadable: Boolean,
         val cmdline: List<String>,
         val sid: Int,
+        val start: Long,
+        val uid: Int,
     )
 
     private val procs = LinkedHashMap<Int, Proc>()
@@ -31,8 +33,10 @@ class FakeProcFs(private val childrenFiles: Boolean) : ProcFs {
         statReadable: Boolean = true,
         cmdline: List<String> = listOf("sh"),
         sid: Int = pid,
+        start: Long = 0,
+        uid: Int = 10200,
     ) {
-        procs[pid] = Proc(ppid, tracer, state, forkedBy, threads, statusReadable, statReadable, cmdline, sid)
+        procs[pid] = Proc(ppid, tracer, state, forkedBy, threads, statusReadable, statReadable, cmdline, sid, start, uid)
     }
 
     fun vanishAfterListing(pid: Int, listing: Int) {
@@ -56,11 +60,11 @@ class FakeProcFs(private val childrenFiles: Boolean) : ProcFs {
 
     override fun status(pid: Int): String? = read("status", pid) {
         if (!it.statusReadable) null
-        else "Name:\tsh\nState:\t${it.state}\nTgid:\t$pid\nPid:\t$pid\nPPid:\t${it.ppid}\nTracerPid:\t${it.tracer}\nUid:\t10200\n"
+        else "Name:\tsh\nState:\t${it.state}\nTgid:\t$pid\nPid:\t$pid\nPPid:\t${it.ppid}\nTracerPid:\t${it.tracer}\nUid:\t${it.uid}\t${it.uid}\t${it.uid}\t${it.uid}\n"
     }
 
     override fun stat(pid: Int): String? = read("stat", pid) {
-        if (!it.statReadable) null else "$pid (s h) ${it.state} ${it.ppid} $pid ${it.sid} 0 -1 4194304"
+        if (!it.statReadable) null else "$pid (s h) ${it.state} ${it.ppid} $pid ${it.sid} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 ${it.start} 0 0"
     }
 
     override fun taskIds(pid: Int): List<Int>? = read("task", pid) { listOf(pid) + it.threads }
