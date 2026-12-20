@@ -21,7 +21,7 @@ class ContainerLog(private val file: File, private val limit: Long = LIMIT, priv
             if (closed) return
             for (i in offset until offset + length) {
                 tail.addLast(bytes[i])
-                if (tail.size > tailLimit) tail.removeFirst()
+                if (tail.size > tailLimit + 1) tail.removeFirst()
             }
             try {
                 if (out == null) size = file.length()
