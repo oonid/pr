@@ -49,10 +49,10 @@ internal object ContainerLaunch {
     }
 
     fun exitOutcome(status: Int, lastLine: String?): Outcome {
-        if (status in 126..127) {
+        if (status in 125..127) {
             lastLine?.trim()?.let(::schemaJson)?.let(::errorOf)?.let { return Outcome.Failed(it.code, it.message) }
         }
-        val signal = (status - 128).takeIf { status > 128 && it <= 64 }
+        val signal = (status - 128).takeIf { status >= 128 && it <= 64 }
         return Outcome.Exited(status, signal)
     }
 
