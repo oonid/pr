@@ -138,7 +138,7 @@ class ContainerSupervisor(
                 update(run, run.record.copy(observation = Observation.LIVE, main = main))
             }
             val outcome = run.record.outcome
-            if (outcome is Outcome.Failed) return StartResult.Failed(record.instance, outcome.code, outcome.message)
+            Unit
         }
         return StartResult.Started(record.instance)
     }
