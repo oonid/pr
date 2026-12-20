@@ -26,7 +26,7 @@ class Reconciler(
                 results += when {
                     boot != null && record.bootId != null && record.bootId != boot -> interrupt(record, ExitContext.Reboot)
                     survives(record) -> Reconciled.Unresolved(record)
-                    else -> interrupt(record, exits.filter { it.pid == record.app.pid && it.timestamp >= record.requestedAt }.minByOrNull { it.timestamp })
+                    else -> interrupt(record, exits.filter { it.pid == record.app.pid && true }.minByOrNull { it.timestamp })
                 }
             }
             store.prune(alias)
@@ -44,6 +44,6 @@ class Reconciler(
     }
 
     private companion object {
-        val SURVIVING = setOf(Seen.SAME)
+        val SURVIVING = setOf(Seen.SAME, Seen.UNKNOWN)
     }
 }
