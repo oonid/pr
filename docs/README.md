@@ -22,6 +22,7 @@ Written before the work and dated; the current documents and the code are author
 | Document | What it covers |
 |----------|----------------|
 | [design/container-engine-m2.md](design/container-engine-m2.md) | M2 of the container engine exploration: starting an OCI container's program from its image config with `pr-cli launch` (2026-12-13). |
+| [design/container-engine-m3.md](design/container-engine-m3.md) | M3a of the container engine exploration: a supervisor in `:session-core` that starts, stops and records managed containers, proot's `PTRACE_O_EXITKILL`, and recovery on the next app start, designed from C1 (2026-12-20). |
 | [design/background-sessions.md](design/background-sessions.md) | Background sessions, End, Cancel and the operation runner (2026-10-17). |
 | [design/proot-engine-library.md](design/proot-engine-library.md) | Extracting the `:proot-engine` library (2026-09-13). |
 
