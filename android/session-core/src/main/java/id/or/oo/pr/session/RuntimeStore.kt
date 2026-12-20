@@ -38,7 +38,7 @@ class RuntimeStore(private val root: File) {
             .map { it.name }
             .sorted()
 
-    fun logFile(alias: String, instance: String): File = TODO()
+    fun logFile(alias: String, instance: String): File = File(dir(alias), "$instance.log")
 
     fun nextGeneration(alias: String): Long = (records(alias).maxOfOrNull { it.generation } ?: 0L) + 1
 
