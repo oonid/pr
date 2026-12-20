@@ -305,7 +305,7 @@ Details in the plan, step 4.
 The §9.2 protocol: stable lock files outside removable directories, one `flock` primitive
 shared by Rust and Kotlin, admission and filesystem-use locks, `remove`/`reset` refusing a
 running container, `exec` with drain on stop, the spawn hand-off crash windows, and pidfd
-signalling. Designed after M3a's device results.
+signalling. Designed after M3a's device results. Designed in [`container-engine-m3b.md`](container-engine-m3b.md).
 
 ## 14. Smaller decisions (confirmed 2026-12-20, as recommended)
 
