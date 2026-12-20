@@ -58,3 +58,7 @@ class PrCliCommand(
         val ANSI_OSC = Regex("\\x1B\\]\\d+;.*?\\x07")
     }
 }
+
+internal fun prCliPath(host: ProotHost): String = TODO()
+
+internal fun prCliEnvironment(host: ProotHost): Map<String, String> = TODO()

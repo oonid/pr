@@ -586,4 +586,37 @@ class SessionManagerTest {
         eventually { manager.running.value.isEmpty() }
         assertTrue(manager.ending.value.isEmpty())
     }
+    @Test
+    fun managedContainersStartTheForegroundAndCountAsRunning() {
+        manager.setManaged(listOf("web"))
+        assertEquals(listOf("web"), manager.running.value)
+        assertEquals(listOf("start"), foregroundCalls)
+        manager.setManaged(emptyList())
+        assertEquals(emptyList<String>(), manager.running.value)
+    }
+
+    @Test
+    fun aSessionAndAManagedContainerOfOneNameCountOnce() {
+        open("alpine")
+        manager.setManaged(listOf("alpine", "web"))
+        assertEquals(listOf("alpine", "web"), manager.running.value)
+        assertEquals(listOf("start"), foregroundCalls)
+    }
+
+    @Test
+    fun keepCpuAwakeResetsWhenTheLastManagedContainerEnds() {
+        manager.setManaged(listOf("web"))
+        manager.setKeepCpuAwake(true)
+        assertEquals(true, manager.keepCpuAwake.value)
+        manager.setManaged(emptyList())
+        assertEquals(false, manager.keepCpuAwake.value)
+    }
+
+    @Test
+    fun endAllAlsoEndsManagedContainers() {
+        var ended = 0
+        manager.onEndAll = { ended++ }
+        manager.endAll()
+        assertEquals(1, ended)
+    }
 }
