@@ -82,6 +82,12 @@ pub struct ContainerLock {
     _file: File,
 }
 
+impl AsRawFd for ContainerLock {
+    fn as_raw_fd(&self) -> std::os::unix::io::RawFd {
+        self._file.as_raw_fd()
+    }
+}
+
 impl ContainerLock {
     pub fn shared(dir: &Path) -> Result<Option<Self>, String> {
         lock_container(dir, libc::LOCK_SH)

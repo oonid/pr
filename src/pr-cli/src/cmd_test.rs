@@ -119,12 +119,17 @@ fn proot_process(proot: &Path, args: Vec<String>) -> Command {
 }
 
 fn proot_command(rootfs: &str, cmd: &str, isolated: bool) -> Command {
+    proot_command_with(rootfs, cmd, isolated, Vec::new())
+}
+
+fn proot_command_with(rootfs: &str, cmd: &str, isolated: bool, lead: Vec<String>) -> Command {
     let binds = if isolated {
         crate::shared::android_system_binds()
     } else {
         Vec::new()
     };
-    let mut args = build_proot_args(rootfs, isolated, false, &binds);
+    let mut args = lead;
+    args.extend(build_proot_args(rootfs, isolated, false, &binds));
     args.extend(["/bin/sh".to_string(), "-c".to_string(), cmd.to_string()]);
     proot_process(Path::new(&get_native_proot()), args)
 }
@@ -280,7 +285,132 @@ fn tracer_kill_failure(rootfs: &str) -> Option<String> {
     ))
 }
 
-fn run_exit_suite(rootfs: &str) -> TapResult {
+const LEASE_GUEST_CASE: &str = "the guest does not inherit the lease";
+const LEASE_RELEASE_CASE: &str = "a killed tracer releases the lease";
+
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+fn try_exclusive(dir: &Path) -> bool {
+    use std::os::unix::io::AsRawFd;
+    crate::install_marker::open_directory(dir).is_ok_and(|file| unsafe {
+        libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0
+    })
+}
+
+fn guest_lease_failure(tracer: u32, traced: &[(u32, u64)], dir: &Path) -> Option<String> {
+    use crate::lease::holds_path;
+    if traced.is_empty() {
+        return Some(format!("{}: proot traced no process", LEASE_GUEST_CASE));
+    }
+    match holds_path(tracer, dir) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Some(format!(
+                "{}: proot does not hold the lease",
+                LEASE_GUEST_CASE
+            ))
+        }
+        Err(error) => {
+            return Some(format!(
+                "{}: cannot read /proc/{}/fd: {}",
+                LEASE_GUEST_CASE, tracer, error
+            ))
+        }
+    }
+    let mut holders = Vec::new();
+    for (pid, _) in traced {
+        match holds_path(*pid, dir) {
+            Ok(false) => {}
+            Ok(true) => holders.push(pid.to_string()),
+            Err(error) => {
+                return Some(format!(
+                    "{}: cannot read /proc/{}/fd: {}",
+                    LEASE_GUEST_CASE, pid, error
+                ))
+            }
+        }
+    }
+    (!holders.is_empty()).then(|| {
+        format!(
+            "{}: guest processes {} hold the lease",
+            LEASE_GUEST_CASE,
+            holders.join(", ")
+        )
+    })
+}
+
+fn lease_failures(rootfs: &str, cache: &Path) -> [Option<String>; 2] {
+    let both = |message: String| {
+        [
+            Some(format!("{}: {}", LEASE_GUEST_CASE, message)),
+            Some(format!("{}: {}", LEASE_RELEASE_CASE, message)),
+        ]
+    };
+    let scratch = Scratch(cache.join(format!("pr-lease-{}", std::process::id())));
+    if let Err(error) = fs::create_dir_all(&scratch.0) {
+        return both(format!("create {}: {}", scratch.0.display(), error));
+    }
+    let dir = match fs::canonicalize(&scratch.0) {
+        Ok(dir) => dir,
+        Err(error) => return both(format!("resolve {}: {}", scratch.0.display(), error)),
+    };
+    let lock = match crate::install_marker::ContainerLock::shared(&dir) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return both(format!("{} vanished", dir.display())),
+        Err(error) => return both(format!("lock {}: {}", dir.display(), error)),
+    };
+    let lead = match crate::lease::proot_lease_args(&lock) {
+        Ok(lead) => lead,
+        Err(error) => return both(format!("pass the lease: {}", error)),
+    };
+    let spawned = proot_command_with(rootfs, "sleep 30 & exec sleep 31", false, lead)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    drop(lock);
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(error) => return both(format!("proot spawn: {}", error)),
+    };
+    let tracer = child.id();
+    let traced = wait_for(std::time::Duration::from_secs(10), || {
+        let found = tracees(tracer);
+        (found.len() >= 2).then_some(found)
+    })
+    .unwrap_or_else(|| tracees(tracer));
+    let guest = guest_lease_failure(tracer, &traced, &dir);
+    let held = !try_exclusive(&dir);
+    let _ = child.kill();
+    let _ = child.wait();
+    let released = wait_for(std::time::Duration::from_secs(2), || {
+        try_exclusive(&dir).then_some(())
+    });
+    for pid in survivors(&traced, proc_stat) {
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    }
+    let release = if traced.is_empty() {
+        Some("proot traced no process")
+    } else if !held {
+        Some("nothing held the lease while proot ran")
+    } else if released.is_none() {
+        Some("the lease was still held 2 s after SIGKILL to proot")
+    } else {
+        None
+    };
+    [
+        guest,
+        release.map(|reason| format!("{}: {}", LEASE_RELEASE_CASE, reason)),
+    ]
+}
+
+fn run_exit_suite(rootfs: &str, cache: &Path) -> TapResult {
     msg_status("Running test suite: exit...");
     let mut result = TapResult {
         passed: 0,
@@ -309,6 +439,9 @@ fn run_exit_suite(rootfs: &str) -> TapResult {
         record(name, exit_case_failure(name, want, got));
     }
     record(TRACER_KILL_CASE, tracer_kill_failure(rootfs));
+    let [guest, release] = lease_failures(rootfs, cache);
+    record(LEASE_GUEST_CASE, guest);
+    record(LEASE_RELEASE_CASE, release);
     println!(
         "{} passed, {} failed, {} skipped",
         result.passed, result.failed, result.skipped
@@ -526,6 +659,19 @@ pub fn command_test(distro: &str, suite: Option<&str>, verbose: bool) -> Result<
         return Err("not installed".to_string());
     }
 
+    let _lease = match crate::lease::Lease::take(distro) {
+        Ok(lease) => lease,
+        Err(crate::lease::LeaseError::Busy) => {
+            msg_error(&crate::lease::busy_message(distro));
+            return Err("busy".to_string());
+        }
+        Err(crate::lease::LeaseError::Gone) => {
+            msg_error(&format!("distribution '{}' is not installed.", distro));
+            return Err("not installed".to_string());
+        }
+        Err(crate::lease::LeaseError::Failed(error)) => return Err(error),
+    };
+
     println!();
     msg_status(&format!("Testing distro: {}", distro));
     println!();
@@ -599,7 +745,7 @@ pub fn command_test(distro: &str, suite: Option<&str>, verbose: bool) -> Result<
 
     for suite_name in &target_suites {
         if *suite_name == "exit" {
-            let result = run_exit_suite(&rootfs);
+            let result = run_exit_suite(&rootfs, Path::new(&cache_dir));
             total_passed += result.passed;
             total_failed += result.failed;
             all_failures.extend(result.failures);
@@ -746,6 +892,32 @@ mod tests {
         assert_eq!(fs::read_link(&again).expect("read alias"), second);
         assert_ne!(Path::new(&again), second.as_path());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn the_guest_lease_check_wants_the_tracer_to_hold_it_and_no_tracee() {
+        let dir = std::env::temp_dir().join(format!("pr-cli-guest-lease-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("dir");
+        let dir = fs::canonicalize(&dir).expect("canonical");
+        let me = std::process::id();
+        let other = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .expect("sleep");
+        let tracee = [(other.id(), 0)];
+        let failure =
+            |traced: &[(u32, u64)]| guest_lease_failure(me, traced, &dir).unwrap_or_default();
+        assert!(failure(&[]).ends_with("proot traced no process"));
+        assert!(failure(&tracee).ends_with("proot does not hold the lease"));
+        let open = crate::install_marker::open_directory(&dir).expect("open");
+        assert_eq!(guest_lease_failure(me, &tracee, &dir), None);
+        assert!(failure(&[(me, 0)]).ends_with(&format!("guest processes {} hold the lease", me)));
+        assert!(failure(&[(u32::MAX, 0)]).contains("cannot read /proc/"));
+        drop(open);
+        let mut other = other;
+        let _ = other.kill();
+        let _ = other.wait();
+        let _ = fs::remove_dir(&dir);
     }
 
     #[test]

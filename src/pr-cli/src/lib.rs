@@ -9,6 +9,7 @@ pub mod install;
 pub mod install_marker;
 pub mod install_model;
 pub mod launch;
+pub mod lease;
 pub mod login;
 pub mod oci;
 pub mod plugin;
