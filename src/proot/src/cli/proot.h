@@ -65,6 +65,7 @@ static int handle_option_ashmem_memfd(Tracee *tracee, const Cli *cli, const char
 static int handle_option_sysvipc(Tracee *tracee, const Cli *cli, const char *value);
 static int handle_option_kill_on_exit(Tracee *tracee, const Cli *cli, const char *value);
 static int handle_option_guest_env_fd(Tracee *tracee, const Cli *cli, const char *value);
+static int handle_option_lease_fd(Tracee *tracee, const Cli *cli, const char *value);
 static int handle_option_L(Tracee *tracee, const Cli *cli, const char *value);
 static int handle_option_H(Tracee *tracee, const Cli *cli, const char *value);
 static int handle_option_p(Tracee *tracee, const Cli *cli, const char *value);
@@ -171,6 +172,16 @@ Copyright (C) 2015 STMicroelectronics, licensed under GPL v2 or later.",
 \tmost 256 KiB.  They become the whole environment of the command;\n\
 \tPRoot keeps its own environment and reads its settings from it.\n\
 \tThe descriptor is read and closed before the command starts.",
+	},
+	{ .class = "Regular options",
+	  .arguments = {
+		{ .name = "--lease-fd", .separator = '=', .value = "fd" },
+		{ .name = NULL, .separator = '\0', .value = NULL } },
+	  .handler = handle_option_lease_fd,
+	  .description = "Keep *fd* open in PRoot only, never in the command.",
+	  .detail = "\tThe descriptor stays open in PRoot until it exits; it is marked\n\
+\tclose-on-exec, so the command and every process it starts never\n\
+\tinherit it.  A lock held through it lasts as long as PRoot.",
 	},
 	{ .class = "Regular options",
 	  .arguments = {

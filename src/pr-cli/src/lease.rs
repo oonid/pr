@@ -65,8 +65,7 @@ pub fn proot_lease_args(fd: &impl AsRawFd) -> std::io::Result<Vec<String>> {
 }
 
 pub fn lease_flag(fd: RawFd) -> Vec<String> {
-    let _ = fd;
-    Vec::new()
+    vec![format!("--lease-fd={}", fd)]
 }
 
 pub fn inheritable(fd: &impl AsRawFd) -> std::io::Result<RawFd> {
@@ -206,6 +205,11 @@ mod tests {
         assert_ne!(cloexec(fd), 0);
         assert_eq!(lease.proot_args().expect("args"), lease_flag(fd));
         assert_eq!(cloexec(fd), 0);
+    }
+
+    #[test]
+    fn the_lease_flag_names_the_descriptor_for_proot() {
+        assert_eq!(lease_flag(7), vec!["--lease-fd=7".to_string()]);
     }
 
     #[test]

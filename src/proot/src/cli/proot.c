@@ -25,6 +25,7 @@
 #include <stdio.h>     /* printf(3), fflush(3), */
 #include <unistd.h>    /* write(2), read(2), close(2), */
 #include <errno.h>     /* errno, EINTR, */
+#include <fcntl.h>     /* fcntl(2), FD_CLOEXEC, */
 
 #include "cli/cli.h"
 #include "cli/note.h"
@@ -277,6 +278,30 @@ static int handle_option_guest_env_fd(Tracee *tracee, const Cli *cli UNUSED, con
 	tracee->guest_env = read_guest_env(tracee, fd);
 	if (tracee->guest_env == NULL)
 		return -1;
+
+	return 0;
+}
+
+static int handle_option_lease_fd(Tracee *tracee, const Cli *cli UNUSED, const char *value)
+{
+	int status;
+	int flags;
+	int fd;
+
+	status = parse_integer_option(tracee, &fd, value, "--lease-fd");
+	if (status < 0)
+		return status;
+
+	flags = fd < 0 ? -1 : fcntl(fd, F_GETFD);
+	if (flags < 0) {
+		note(tracee, ERROR, USER, "--lease-fd: %d is not a file descriptor", fd);
+		return -1;
+	}
+
+	if (fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0) {
+		note(tracee, ERROR, SYSTEM, "--lease-fd: fcntl(%d)", fd);
+		return -1;
+	}
 
 	return 0;
 }
