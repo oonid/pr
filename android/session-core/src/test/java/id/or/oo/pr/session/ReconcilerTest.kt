@@ -96,6 +96,15 @@ class ReconcilerTest {
     }
 
     @Test
+    fun theFirstAppExitAfterTheRequestIsTheContext() {
+        val old = record()
+        store.write(old)
+        val first = ExitContext.AppExit(4300, 2, 9, null, 1797750000300L)
+        exits = listOf(ExitContext.AppExit(4300, 10, 0, "[FORCE STOP]", 1797750000900L), first)
+        assertEquals(listOf(Reconciled.Interrupted(interrupted(old, first))), reconciler.reconcile())
+    }
+
+    @Test
     fun withoutAMatchingAppExitTheContextIsEmpty() {
         val old = record()
         store.write(old)

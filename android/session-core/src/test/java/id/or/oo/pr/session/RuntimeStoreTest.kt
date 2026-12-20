@@ -76,6 +76,16 @@ class RuntimeStoreTest {
     }
 
     @Test
+    fun aRecordFiledUnderAnotherAliasOrNameIsSkipped() {
+        store.write(record(alias = "b", generation = 1))
+        File(root, "a").mkdirs()
+        File(root, "b/%032x.json".format(1)).copyTo(File(root, "a/%032x.json".format(1)))
+        File(root, "b/%032x.json".format(1)).copyTo(File(root, "b/%032x.json".format(2)))
+        assertEquals(emptyList<RuntimeRecord>(), store.records("a"))
+        assertEquals(listOf(1L), store.records("b").map { it.generation })
+    }
+
+    @Test
     fun anUnknownAliasHasNoRecords() {
         assertEquals(emptyList<RuntimeRecord>(), store.records("nothing"))
     }
