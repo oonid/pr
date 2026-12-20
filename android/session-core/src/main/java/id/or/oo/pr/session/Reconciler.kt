@@ -1,4 +1,4 @@
-package| record.app == self|id.or.oo.pr.session
+package id.or.oo.pr.session
 
 sealed interface Reconciled {
     val record: RuntimeRecord

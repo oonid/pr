@@ -45,7 +45,7 @@ class RuntimeStore(private val root: File) {
         records(alias)
             .filter { it.observation == Observation.ENDED }
             .sortedByDescending { it.generation }
-            .drop(keepEnded)
+            .drop(keepEnded + 1)
             .forEach { record ->
                 dir.listFiles().orEmpty()
                     .filter { it.name == "${record.instance}.json" || it.name.startsWith("${record.instance}.log") }
