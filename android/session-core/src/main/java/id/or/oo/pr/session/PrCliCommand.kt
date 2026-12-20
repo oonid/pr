@@ -19,25 +19,8 @@ class PrCliCommand(
 ) : DistroCommand {
 
     override suspend fun run(args: List<String>, onLine: (String) -> Unit): Int {
-        val binDir = File(host.prefixDir, "bin")
-
-        val env = withContext(Dispatchers.IO) {
-            mapOf(
-                "APP_PREFIX" to host.prefixDir.absolutePath,
-                "APP_HOME" to host.homeDir.absolutePath,
-                "APP_PACKAGE" to host.packageName,
-                "PATH" to "${binDir.absolutePath}:/system/bin:/system/xbin",
-                "PROOT_NO_SECCOMP" to "1",
-                "PROOT_TMP_DIR" to host.cacheDir.absolutePath,
-                "HOME" to host.homeDir.absolutePath,
-                "TERM" to "xterm-256color",
-                "TMPDIR" to host.cacheDir.absolutePath,
-                "APP_DNS_SERVERS" to host.dnsServers.joinToString(","),
-            )
-        }
-
-        val prCli = File(binDir, "pr-cli").absolutePath
-        val cmd = listOf(prCli) + args
+        val env = withContext(Dispatchers.IO) { prCliEnvironment(host) }
+        val cmd = listOf(prCliPath(host)) + args
 
         Log.d(TAG, "Running ${prCliSummary(args)}")
         val exitCode = runner.run(cmd, env) { line ->
@@ -59,6 +42,20 @@ class PrCliCommand(
     }
 }
 
-internal fun prCliPath(host: ProotHost): String = TODO()
+internal fun prCliPath(host: ProotHost): String = File(File(host.prefixDir, "bin"), "pr-cli").absolutePath
 
-internal fun prCliEnvironment(host: ProotHost): Map<String, String> = TODO()
+internal fun prCliEnvironment(host: ProotHost): Map<String, String> {
+    val binDir = File(host.prefixDir, "bin")
+    return mapOf(
+        "APP_PREFIX" to host.prefixDir.absolutePath,
+        "APP_HOME" to host.homeDir.absolutePath,
+        "APP_PACKAGE" to host.packageName,
+        "PATH" to "${binDir.absolutePath}:/system/bin:/system/xbin",
+        "PROOT_NO_SECCOMP" to "1",
+        "PROOT_TMP_DIR" to host.cacheDir.absolutePath,
+        "HOME" to host.homeDir.absolutePath,
+        "TERM" to "xterm-256color",
+        "TMPDIR" to host.cacheDir.absolutePath,
+        "APP_DNS_SERVERS" to host.dnsServers.joinToString(","),
+    )
+}
