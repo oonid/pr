@@ -187,7 +187,7 @@ class ContainerSupervisor(
         val run = synchronized(lock) {
             runs[alias]?.also {
                 it.stopping = true
-                update(it, it.record.copy(observation = Observation.DRAINING))
+                update(it, it.record.copy(desired = Desired.STOP, observation = Observation.DRAINING))
             }
         } ?: return StopResult.NotRunning
         signalMain(run, run.stopSignal)
@@ -202,7 +202,7 @@ class ContainerSupervisor(
                 return StopResult.Ended(Outcome.Killed)
             }
             run.unresolved = true
-            update(run, run.record.copy(outcome = Outcome.Unknown))
+            update(run, run.record)
         }
         return StopResult.Ended(Outcome.Unknown)
     }
