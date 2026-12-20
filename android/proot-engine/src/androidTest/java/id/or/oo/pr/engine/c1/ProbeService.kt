@@ -177,7 +177,7 @@ class ProbeService : Service() {
 
     private fun pty() {
         val argv = harness.prCli("launch", BUSYBOX, "--", "sh")
-        val env = harness.prCliEnv().map { "${it.key}=${it.value}" }.toTypedArray()
+        val env = harness.prCliEnv().flatMap { listOf(it.key, it.value) }.toTypedArray()
         val (fd, pid) = synchronized(startLock) { PtyNative.forkPtyWithPid(argv[0], argv.toTypedArray(), env, 24, 80) }
         if (fd < 0) {
             journal.write("pty_failed", mapOf("fd" to fd))

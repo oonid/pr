@@ -146,3 +146,43 @@ What it left open:
   processes, so this is the case where guests are frozen or killed with no user action. The
   new `background` path stops the service and presses Home, and every snapshot now reads the
   app's `cgroup.freeze`.
+
+### Request 016 (2026-12-20, same phone and boot, commit `d3cab07`)
+
+Cycles `none`, `kill-guest` and `background`. Nothing left running after any cycle. The
+operator's result is `016-device-c1-rerun.result.md` (016 was already taken by another
+project's request, so the next request from here takes a free number).
+
+1. **`pty`: a probe bug, not a terminal one.** Its output was
+   `pr-cli: launch: CONTAINER_NOT_FOUND: a1-busybox is not installed`. `PtyNative.forkPtyWithPid`
+   takes the environment as flat key/value pairs (`"APP_PREFIX", path, …`, as
+   `ProotLauncher.buildEnvVars` builds it). The probe passed `"KEY=VALUE"` strings, so pairs
+   merged and `APP_PREFIX` became `<prefix>=PROOT_TMP_DIR=<cache>`. The probe now passes pairs.
+   The terminal path was not rerun: a PTY child is a direct child of the app process like the
+   others, so it falls in the same process group, and M3's device checks start containers
+   through the app's own launcher anyway.
+2. **Killing a guest's child leaves the container running.** `tree` had both processes
+   (`sleep 3601`, parent the tracer; `sleep 3600`, its child). The KILL hit `sleep 3600`;
+   `sleep 3601` and the tracer kept running and `tree` never exited. The killed child stayed a
+   **zombie** under `sleep 3601`: a guest has no init, and a main process that never waits
+   leaves its dead children unreaped until the container ends.
+3. **Backgrounded with the service stopped and the screen on, nothing was frozen or killed in
+   60 s.** `cgroup.freeze` read `0` in every snapshot (the app keeps its own cgroup,
+   `/apps/uid_<n>/pid_<n>`); nginx answered and every process stayed. 60 s with the screen on
+   is not long enough to rule out the freezer or the low-memory killer later, or with the screen
+   off: M3 should keep the foreground service while any container runs rather than rely on
+   this.
+
+## Conclusions for M3
+
+- A container's lifetime is bounded by the app process. The foreground service is what keeps
+  that process alive and ranked when the UI is gone; stopping it does not stop containers, so
+  M3 must stop them explicitly when it means to.
+- Every way the process ends (kill, force stop, Task Manager Stop) also ends every container.
+  Force stop and Task Manager Stop give no callback; the evidence is `ApplicationExitInfo` on the
+  next start, plus PID and start-time checks of what was recorded.
+- A tracer that dies leaves its guests running untraced under init until the process ends.
+  `PTRACE_O_EXITKILL` in proot's options closes that.
+- A dead main process ends its container with proot's exit status (128 + signal); a dead child
+  does not, and may remain a zombie.
+- `pidfd_open` works under the app's seccomp filter.
