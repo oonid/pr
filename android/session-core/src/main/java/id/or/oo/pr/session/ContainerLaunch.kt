@@ -21,7 +21,7 @@ sealed interface LaunchPlan {
 internal object ContainerLaunch {
 
     fun planArgs(alias: String, options: StartOptions): List<String> =
-        listOf("launch", alias, "--plan", "--json") + common(options)
+        listOf("launch", alias, "--json") + common(options)
 
     fun launchArgs(alias: String, options: StartOptions): List<String> =
         listOf("launch", alias, "--json") + common(options)
