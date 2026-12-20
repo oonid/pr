@@ -8,7 +8,7 @@ from `explore/container-engine`, each with a PR back.
 |------|--------|--------|
 | 1. proot `PTRACE_O_EXITKILL`, `exit` suite case 5 (§4) | `m3/exitkill` | Done: PR #91, request 026 |
 | 2. Identity check, runtime record, reconcile (§7, §9) | `m3/record` | Done: PR #92 (JVM only; 14 of 14 mutants killed) |
-| 3. Supervisor start and stop, wait statuses, logs, foreground service (§5, §6, §8, §10) | `m3/supervisor` | In progress |
+| 3. Supervisor start and stop, wait statuses, logs, foreground service (§5, §6, §8, §10) | `m3/supervisor` | In progress: PR #94 (JVM only) |
 | 4. Acceptance harness and device request (§12) | | Not started |
 
 ## Step 1: tracees die with the tracer
