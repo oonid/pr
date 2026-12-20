@@ -8,8 +8,8 @@ from `explore/container-engine`, each with a PR back.
 |------|--------|--------|
 | 1. proot `PTRACE_O_EXITKILL`, `exit` suite case 5 (§4) | `m3/exitkill` | Done: PR #91, request 026 |
 | 2. Identity check, runtime record, reconcile (§7, §9) | `m3/record` | Done: PR #92 (JVM only; 14 of 14 mutants killed) |
-| 3. Supervisor start and stop, wait statuses, logs, foreground service (§5, §6, §8, §10) | `m3/supervisor` | In progress: PR #94 (JVM only) |
-| 4. Acceptance harness and device request (§12) | | Not started |
+| 3. Supervisor start and stop, wait statuses, logs, foreground service (§5, §6, §8, §10) | `m3/supervisor` | Done: PR #94 (JVM only; 32 of 33 mutants killed) |
+| 4. Acceptance harness and device request (§12) | `m3/harness` | In progress |
 
 ## Step 1: tracees die with the tracer
 
@@ -43,3 +43,29 @@ included) and C1's `kill-tracer` cycle, which should now leave no nginx process.
 - **The app's Test**, with the app rebuilt from this commit (same signing key, data kept):
   **92/92 on Alpine 3.24 and 92/92 on Ubuntu 26.04.1**. The `exit` suite passed all five cases on
   both, including "a killed tracer takes its tracees with it".
+
+## Step 4: acceptance harness
+
+`HarnessService` in `:session-core`'s test APK (`id.or.oo.pr.session.test`), guarded by
+`android.permission.DUMP`, runs the real `ContainerSupervisor` and `Reconciler` that
+`AndroidContainers` builds for the app, over the test package's own prefix (bootstrapped by
+`PrBootstrap`) and `noBackupFilesDir/pr-runtime`. It installs the A1 fixtures `a1-busybox` and
+`a1-nginx` at their pinned digests and has four scenarios:
+
+| Scenario | Container | Program |
+|----------|-----------|---------|
+| `nginx` | `a1-nginx` | `nginx -g 'daemon off;' -c /etc/nginx/m3.conf`, answering `m3-nginx` on 127.0.0.1:8084 |
+| `short` | `a1-busybox` | `sh -c 'echo m3-short-output; exit 7'` |
+| `stubborn` | `a1-busybox` | `sh -c "trap '' TERM; echo m3-stubborn-ready; sleep 3600"`, grace 2 s |
+| `missing` | `m3-absent` | none: the container is not installed |
+
+Actions come from `am start-foreground-service` (`INSTALL`, `START`, `STOP`, `STATUS`,
+`KILL_TRACER`, `SEED`, `RECONCILE`), run one at a time, and write JSON lines to
+`files/m3/journal.jsonl`: the result, the runtime record, the log tail and the app UID's
+processes. The service reconciles when it is created, so restarting it after a kill or force
+stop shows what reconciliation made of the earlier run. `SEED` writes a record naming the live
+nginx's tracer and main with other start times and reconciles at once.
+
+`scripts/explore/m3a.sh` drives it: `install`, `fixtures`, then one `check` per row of the
+design's §12 table, `collect` and `uninstall`. The task swipe and Task Manager Stop are done by
+hand, followed by `check after-hand`.
