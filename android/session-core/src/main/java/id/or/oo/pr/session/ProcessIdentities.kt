@@ -3,7 +3,7 @@ package id.or.oo.pr.session
 enum class Seen { SAME, REUSED, ZOMBIE, GONE, UNKNOWN }
 
 internal fun startTime(stat: String): Long? =
-    stat.substringAfterLast(')', missingDelimiterValue = "").trim().split(' ').getOrNull(18)?.toLongOrNull()
+    stat.substringAfterLast(')', missingDelimiterValue = "").trim().split(' ').getOrNull(19)?.toLongOrNull()
 
 internal fun realUid(status: String): Int? =
     status.lineSequence().firstOrNull { it.startsWith("Uid:") }

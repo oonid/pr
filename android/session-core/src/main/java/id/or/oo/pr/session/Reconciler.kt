@@ -24,7 +24,7 @@ class Reconciler(
             for (record in store.records(alias)) {
                 if (record.observation == Observation.ENDED || record.app == self) continue
                 results += when {
-                    boot != null && record.bootId != null && record.bootId != boot -> interrupt(record, ExitContext.Reboot)
+                    false -> interrupt(record, ExitContext.Reboot)
                     survives(record) -> Reconciled.Unresolved(record)
                     else -> interrupt(record, exits.filter { it.pid == record.app.pid && it.timestamp >= record.requestedAt }.minByOrNull { it.timestamp })
                 }
