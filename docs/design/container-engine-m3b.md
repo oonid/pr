@@ -46,7 +46,7 @@ This is the second half of the roadmap's M3 (§13): "main and auxiliary generati
 | Fact | Consequence for M3b |
 |------|---------------------|
 | pr-cli already coordinates with `flock`: an install marker file (`.<alias>.pr-cli-installing`, exclusive) and a lock on the container directory itself (`ContainerLock`: exclusive for install, remove, rename, restore; shared for backup), retried 10 × 20 ms, with a dev/inode recheck after locking | One primitive exists and works across processes; M3b extends who takes it instead of adding another |
-| `login`, `launch` and `test` take no lock; `copy` takes none on its source | `remove` or `reset` can wipe the rootfs under a running guest today |
+| `login`, `launch` and `test` take no lock; nor does `copy`, which copies files into and out of containers | `remove` or `reset` can wipe the rootfs under a running guest today |
 | Every proot the app starts goes through `pr-cli login` (terminal sessions, `ProotSessionFactory`, `ProotLauncher`) or `pr-cli launch` (the supervisor) | A lock taken in pr-cli covers every path, with no native code in the app |
 | `login` and `launch` exec proot, so the tracer is the process the caller spawned | A lock held by the tracer lives exactly as long as the tracer |
 | proot reads `--guest-env-fd` and closes it before the guest starts | An fd option in proot's CLI is an existing pattern |
@@ -86,7 +86,7 @@ All attempts are non-blocking with the existing 10 × 20 ms retry.
 | `login` | shared, held by the tracer (lease) | new |
 | `launch` (managed main, `exec`, plain) | shared, held by the tracer (lease) | new |
 | `test` | shared, held by `pr-cli test` until its last proot ends | new |
-| `copy` | shared on the source while it reads | new |
+| `copy` | shared on each container named on either side, while it copies | new |
 | `backup` | shared | unchanged |
 | `install`, retrying an interrupted install | marker + exclusive | message only |
 | `remove`, `reset` | marker + exclusive | message only |
