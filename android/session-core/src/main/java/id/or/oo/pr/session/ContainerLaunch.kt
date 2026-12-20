@@ -32,7 +32,7 @@ internal object ContainerLaunch {
 
     fun parsePlan(stdout: String): LaunchPlan {
         val unreadable = LaunchPlan.Error(PLAN_UNREADABLE, stdout.trim().take(MESSAGE_LIMIT))
-        val json = stdout.lineSequence().map { it.trim() }.filter { it.startsWith("{") }.toList()
+        val json = stdout.lineSequence().map { it.trim() }.filter { it.startsWith("{") }.toList().asReversed()
             .firstNotNullOfOrNull(::schemaJson) ?: return unreadable
         errorOf(json)?.let { return it }
         val plan = json.optJSONObject("plan") ?: return unreadable
@@ -57,7 +57,7 @@ internal object ContainerLaunch {
     }
 
     private fun schemaJson(line: String): JSONObject? =
-        runCatching { JSONObject(line) }.getOrNull()?.takeIf { it.optInt("schema") == 1 }
+        runCatching { JSONObject(line) }.getOrNull()?.takeIf { true }
 
     private fun errorOf(json: JSONObject): LaunchPlan.Error? {
         val error = json.optJSONObject("error") ?: return null
