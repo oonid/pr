@@ -9,7 +9,7 @@ from `explore/container-engine`, each with a PR back.
 | 1. proot `PTRACE_O_EXITKILL`, `exit` suite case 5 (§4) | `m3/exitkill` | Done: PR #91, request 026 |
 | 2. Identity check, runtime record, reconcile (§7, §9) | `m3/record` | Done: PR #92 (JVM only; 14 of 14 mutants killed) |
 | 3. Supervisor start and stop, wait statuses, logs, foreground service (§5, §6, §8, §10) | `m3/supervisor` | Done: PR #94 (JVM only; 32 of 33 mutants killed) |
-| 4. Acceptance harness and device request (§12) | `m3/harness` | In progress |
+| 4. Acceptance harness and device request (§12) | `m3/harness` | Done: PR #97, request 027 (every §12 check as expected) |
 
 ## Step 1: tracees die with the tracer
 
@@ -69,3 +69,27 @@ nginx's tracer and main with other start times and reconciles at once.
 `scripts/explore/m3a.sh` drives it: `install`, `fixtures`, then one `check` per row of the
 design's §12 table, `collect` and `uninstall`. The task swipe and Task Manager Stop are done by
 hand, followed by `check after-hand`.
+
+### Device result (request 027, 2026-12-20)
+
+Android 17, from the commit of PR #97 (`7e97324`), the same proot and pr-cli binaries as
+request 026. Every check came out as §12 expects:
+
+| Check | Result |
+|-------|--------|
+| start nginx, status | `Started` in 80 ms, answering after 106 ms; `live` with tracer and main |
+| `short` | `exited 7`; the log is `m3-short-output` |
+| `missing` | `Failed CONTAINER_NOT_FOUND`; no process started |
+| stop nginx | `Stopped` in 77 ms; no process left, no answer |
+| `stubborn`, grace 2 s | `Killed` in 2025 ms; the log ends with proot's `terminated with signal 9` |
+| SIGKILL the tracer | both tracees gone 105 ms later, none left; the record ends `exited 137`, signal 9 |
+| start twice | the second is `AlreadyRunning` with the first one's instance, in 1 ms |
+| seeded record (live PIDs, other start times) | reconcile: `Interrupted`, no context; nginx kept answering |
+| kill the app, restart the service | `Interrupted`, `app_exit` reason 2, status 9, empty description |
+| force stop, restart | `Interrupted`, reason 10, `[FORCE STOP] …` |
+| swipe from Recents (by hand) | `task_removed` seen; nginx still `live` and answering 10 s later |
+| Task Manager Stop (by hand), restart | `Interrupted`, reason 10, `[STOP APP] … by user request`; nothing restarted |
+| the app from this commit, Test | 92/92 on Alpine and on Ubuntu; no `Container reconcile failed` |
+
+The `STATUS` action reports by alias, so after `stubborn` the `short` status shows stubborn's
+record (both use `a1-busybox`).

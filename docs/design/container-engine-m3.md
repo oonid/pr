@@ -293,6 +293,13 @@ script with `am`, but calling the real `ContainerSupervisor` instead of the prob
 | start the same alias twice | the second returns `AlreadyRunning` |
 | app's Test on Alpine and Ubuntu | all runs pass, including the new exit case |
 
+Result (request 027, 2026-12-20, Android 17): every row as expected. Stop took 77 ms, the
+stubborn guest was killed after 2025 ms, and after a SIGKILL of the tracer both tracees were gone
+within 105 ms (recorded `exited 137`). Reconciliation recorded reason 2 (empty description) for a
+killed process and reason 10 for force stop and Task Manager Stop, each with its own description,
+and restarted nothing. The app built from the same commit passed Test 92/92 on Alpine and Ubuntu.
+Details in the plan, step 4.
+
 ## 13. M3b, for orientation
 
 The §9.2 protocol: stable lock files outside removable directories, one `flock` primitive
