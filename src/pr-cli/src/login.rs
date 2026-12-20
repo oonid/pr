@@ -230,6 +230,20 @@ pub fn command_login(
         return Err("not installed".to_string());
     }
 
+    let lease = match crate::lease::Lease::take(distro_name) {
+        Ok(lease) => lease,
+        Err(crate::lease::LeaseError::Busy) => {
+            msg_error(&crate::lease::busy_message(distro_name));
+            return Err("busy".to_string());
+        }
+        Err(crate::lease::LeaseError::Gone) => {
+            msg_error(&format!("distribution '{}' is not installed.", distro_name));
+            return Err("not installed".to_string());
+        }
+        Err(crate::lease::LeaseError::Failed(error)) => return Err(error),
+    };
+    let rootfs = lease.rootfs().to_string();
+
     let entry = find_user_in_passwd(Path::new(&rootfs), user)?;
 
     refresh_resolv_conf(Path::new(&rootfs));
@@ -273,6 +287,11 @@ pub fn command_login(
     let proot = get_native_proot();
 
     let mut full_args = Vec::new();
+    full_args.extend(
+        lease
+            .proot_args()
+            .map_err(|e| format!("pass the lease to proot: {}", e))?,
+    );
     full_args.extend(args);
     full_args.extend(cmd_args);
 
@@ -826,6 +845,32 @@ mod tests {
         let err = command_login("debian", "alice", false, false, &[], &[])
             .expect_err("must fail when user does not exist");
         assert!(err.contains("no user 'alice' defined in /etc/passwd"));
+
+        std::env::remove_var("APP_PREFIX");
+        let _ = fs::remove_dir_all(tmp_dir);
+    }
+
+    #[test]
+    fn command_login_refuses_a_container_held_exclusive() {
+        let _guard = env_lock().lock().expect("lock env");
+        let tmp_dir = unique_temp_dir("pr-cli-login-busy");
+        let prefix = tmp_dir.join("usr");
+        let rootfs = prefix.join("var/lib/pr/installed-rootfs/debian");
+        fs::create_dir_all(rootfs.join("etc")).expect("create etc");
+        fs::write(rootfs.join("etc/passwd"), "root:x:0:0:root:/root:/bin/sh\n")
+            .expect("write passwd");
+        std::env::set_var("APP_PREFIX", prefix.to_string_lossy().to_string());
+
+        let held = crate::install_marker::ContainerLock::exclusive(&rootfs, "debian")
+            .expect("exclusive")
+            .expect("held");
+        assert_eq!(
+            command_login("debian", "alice", false, false, &[], &[]),
+            Err("busy".to_string())
+        );
+        drop(held);
+        let err = command_login("debian", "alice", false, false, &[], &[]).expect_err("no user");
+        assert!(err.contains("no user 'alice'"));
 
         std::env::remove_var("APP_PREFIX");
         let _ = fs::remove_dir_all(tmp_dir);

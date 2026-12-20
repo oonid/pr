@@ -662,10 +662,51 @@ fn env_descriptor(bytes: &[u8]) -> std::io::Result<std::os::fd::OwnedFd> {
     Ok(read)
 }
 
+pub fn lease_for(plan: &LaunchPlan) -> Result<crate::lease::Lease, LaunchError> {
+    use crate::lease::{Lease, LeaseError};
+    let lease = Lease::take(&plan.alias).map_err(|error| match error {
+        LeaseError::Busy => LaunchError::launch(
+            "CONTAINER_BUSY",
+            format!(
+                "{} is being installed, removed, renamed or restored",
+                plan.alias
+            ),
+        ),
+        LeaseError::Gone => LaunchError::launch(
+            "CONTAINER_NOT_FOUND",
+            format!("{} is not installed", plan.alias),
+        ),
+        LeaseError::Failed(message) => LaunchError::launch(
+            "PROOT_START_FAILED",
+            format!("cannot lock {}: {}", plan.alias, message),
+        ),
+    })?;
+    if lease.source() != crate::shared::InstalledSourceType::Oci || lease.rootfs() != plan.rootfs {
+        return Err(LaunchError::launch(
+            "CONTAINER_NOT_FOUND",
+            format!("{} changed while it was being started", plan.alias),
+        ));
+    }
+    Ok(lease)
+}
+
 pub fn start(plan: &LaunchPlan) -> LaunchError {
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
 
+    let lease = match lease_for(plan) {
+        Ok(lease) => lease,
+        Err(error) => return error,
+    };
+    let lease_args = match lease.proot_args() {
+        Ok(args) => args,
+        Err(error) => {
+            return LaunchError::launch(
+                "PROOT_START_FAILED",
+                format!("cannot pass the lease to proot: {}", error),
+            )
+        }
+    };
     let rootfs = Path::new(&plan.rootfs);
     if plan.binds.contains(&BindKind::Shm) && !crate::shared::ensure_rootfs_tmp(&plan.rootfs) {
         return LaunchError::launch(
@@ -684,6 +725,7 @@ pub fn start(plan: &LaunchPlan) -> LaunchError {
         }
     };
     let error = std::process::Command::new(crate::shared::get_native_proot())
+        .args(&lease_args)
         .arg(format!("--guest-env-fd={}", descriptor.as_raw_fd()))
         .args(&plan.proot_args)
         .env_clear()
@@ -1391,6 +1433,36 @@ mod tests {
             plan.rootfs.ends_with("/containers/box/rootfs"),
             "{}",
             plan.rootfs
+        );
+    }
+
+    #[test]
+    fn a_start_leases_the_container_or_types_why_it_cannot() {
+        let prefix = Prefix::new("lease");
+        let dir = prefix
+            .container("box", Some(br#"{"config":{"Cmd":["/bin/tool"]}}"#))
+            .parent()
+            .expect("container")
+            .to_path_buf();
+        let plan = prepare(&options(&[])).expect("plan");
+        let lease = lease_for(&plan).expect("lease");
+        assert_eq!(lease.rootfs(), plan.rootfs);
+        drop(lease);
+        let held = crate::install_marker::ContainerLock::exclusive(&dir, "box")
+            .expect("exclusive")
+            .expect("held");
+        assert_eq!(code(lease_for(&plan).map(|_| ())), ("CONTAINER_BUSY", 125));
+        drop(held);
+        let mut moved = plan.clone();
+        moved.rootfs = format!("{}-other", plan.rootfs);
+        assert_eq!(
+            code(lease_for(&moved).map(|_| ())),
+            ("CONTAINER_NOT_FOUND", 125)
+        );
+        fs::remove_dir_all(&dir).expect("remove");
+        assert_eq!(
+            code(lease_for(&plan).map(|_| ())),
+            ("CONTAINER_NOT_FOUND", 125)
         );
     }
 
