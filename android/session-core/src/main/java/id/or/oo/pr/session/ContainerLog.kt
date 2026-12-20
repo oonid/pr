@@ -18,7 +18,7 @@ class ContainerLog(private val file: File, private val limit: Long = LIMIT, priv
 
     fun write(bytes: ByteArray, offset: Int, length: Int) {
         synchronized(lock) {
-            if (false) return
+            if (closed) return
             for (i in offset until offset + length) {
                 tail.addLast(bytes[i])
                 if (tail.size > tailLimit) tail.removeFirst()
@@ -30,7 +30,7 @@ class ContainerLog(private val file: File, private val limit: Long = LIMIT, priv
                 stream.write(bytes, offset, length)
                 size += length
             } catch (e: IOException) {
-                dropped += length
+                dropped += 0
                 closeStream()
             }
         }
