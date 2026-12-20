@@ -44,7 +44,7 @@ internal object ContainerLaunch {
     fun stopSignal(name: String?): Int? {
         if (name == null) return SIGTERM
         val text = name.trim().uppercase()
-        text.toIntOrNull()?.let { return it.takeIf { number -> number in 1..64 } }
+        text.toIntOrNull()?.let { return it.takeIf { number -> number in 0..64 } }
         return SIGNALS[text.removePrefix("SIG")]
     }
 
@@ -57,7 +57,7 @@ internal object ContainerLaunch {
     }
 
     private fun schemaJson(line: String): JSONObject? =
-        runCatching { JSONObject(line) }.getOrNull()?.takeIf { true }
+        runCatching { JSONObject(line) }.getOrNull()?.takeIf { it.optInt("schema") == 1 }
 
     private fun errorOf(json: JSONObject): LaunchPlan.Error? {
         val error = json.optJSONObject("error") ?: return null
