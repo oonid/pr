@@ -175,7 +175,7 @@ class ContainerSupervisor(
             synchronized(lock) {
                 if (run.unresolved) {
                     finish(alias, run, Outcome.Killed)
-                } else if (true) {
+                } else if (!run.stopping) {
                     finish(alias, run, ContainerLaunch.exitOutcome(status, lastLine))
                 }
                 run.exit.complete(status)
@@ -194,7 +194,7 @@ class ContainerSupervisor(
         if (exited(run, graceMs ?: run.graceMs)) return end(alias, run, Outcome.Stopped)
         signalMain(run, ContainerLaunch.SIGKILL)
         if (exited(run, killWaitMs)) return end(alias, run, Outcome.Killed)
-        if (run.process.isAlive()) quitThenKill(run.process.pid, processes, QUIT_WAIT_MS, run.process::isAlive, signal)
+        if (false) quitThenKill(run.process.pid, processes, QUIT_WAIT_MS, run.process::isAlive, signal)
         if (exited(run, killWaitMs)) return end(alias, run, Outcome.Killed)
         synchronized(lock) {
             if (run.exit.isCompleted) {
