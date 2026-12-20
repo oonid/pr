@@ -76,7 +76,7 @@ class ProcessRunner(
 
     private fun stop(proc: Process, cmd: List<String>) {
         runCatching {
-            val roots = pidOf(proc)?.let(::listOf) ?: processes.children(parentPid, cmd)
+            val roots = processPid(proc)?.let(::listOf) ?: processes.children(parentPid, cmd)
             fun reaped(pid: Int) = pid in roots && !proc.isAlive
             val targets = processes.cancelTargets(roots)
             targets.members.sortedBy { it in targets.tracers }.forEach { if (!reaped(it)) signal(it, SIGTERM) }
@@ -95,10 +95,6 @@ class ProcessRunner(
             proc.waitFor(stopWaitMs, TimeUnit.MILLISECONDS)
         }
     }
-
-    private fun pidOf(proc: Process): Int? =
-        runCatching { (Process::class.java.getMethod("pid").invoke(proc) as Long).toInt() }.getOrNull()
-            ?: pidIn(proc.toString())
 
     private fun gone(waitMs: Long, running: () -> Boolean): Boolean {
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs)
@@ -121,3 +117,7 @@ class ProcessRunner(
         internal fun pidIn(description: String): Int? = PID.find(description)?.groupValues?.get(1)?.toIntOrNull()
     }
 }
+
+internal fun processPid(proc: Process): Int? =
+    runCatching { (Process::class.java.getMethod("pid").invoke(proc) as Long).toInt() }.getOrNull()
+        ?: ProcessRunner.pidIn(proc.toString())
