@@ -27,8 +27,8 @@ internal object ContainerLaunch {
         listOf("launch", alias, "--json") + common(options)
 
     private fun common(options: StartOptions): List<String> =
-        options.binds.toList().flatMap { listOf("--bind", it) } +
-            if (options.args.isEmpty()) emptyList() else listOf("--") + options.args
+        options.binds.sorted().flatMap { listOf("--bind", it) } +
+            listOf("--") + options.args
 
     fun parsePlan(stdout: String): LaunchPlan {
         val unreadable = LaunchPlan.Error(PLAN_UNREADABLE, stdout.trim().take(MESSAGE_LIMIT))
