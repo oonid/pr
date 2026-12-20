@@ -21,13 +21,13 @@ sealed interface LaunchPlan {
 internal object ContainerLaunch {
 
     fun planArgs(alias: String, options: StartOptions): List<String> =
-        listOf("launch", alias, "--json") + common(options)
+        listOf("launch", alias, "--plan", "--json") + common(options)
 
     fun launchArgs(alias: String, options: StartOptions): List<String> =
         listOf("launch", alias, "--json") + common(options)
 
     private fun common(options: StartOptions): List<String> =
-        options.binds.sorted().flatMap { listOf("--bind", it) } +
+        options.binds.toList().flatMap { listOf("--bind", it) } +
             if (options.args.isEmpty()) emptyList() else listOf("--") + options.args
 
     fun parsePlan(stdout: String): LaunchPlan {
