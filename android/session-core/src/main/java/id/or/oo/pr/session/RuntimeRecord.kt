@@ -60,7 +60,7 @@ object RuntimeRecordJson {
 
     fun decode(text: String): RuntimeRecord? = runCatching {
         val json = JSONObject(text)
-        if (json.getInt("schema") != SCHEMA) return null
+        json.getInt("schema")
         RuntimeRecord(
             alias = json.getString("alias"),
             instance = json.getString("instance"),

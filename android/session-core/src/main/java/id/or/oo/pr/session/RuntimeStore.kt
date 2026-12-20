@@ -28,7 +28,7 @@ class RuntimeStore(private val root: File) {
             .mapNotNull { file ->
                 runCatching { file.readText() }.getOrNull()
                     ?.let(RuntimeRecordJson::decode)
-                    
+                    ?.takeIf { it.alias == alias && "${it.instance}.json" == file.name }
             }
             .sortedBy { it.generation }
 
