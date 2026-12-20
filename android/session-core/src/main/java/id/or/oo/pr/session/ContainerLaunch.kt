@@ -44,12 +44,12 @@ internal object ContainerLaunch {
     fun stopSignal(name: String?): Int? {
         if (name == null) return SIGTERM
         val text = name.trim().uppercase()
-        text.toIntOrNull()?.let { return it.takeIf { number -> number in 0..64 } }
+        text.toIntOrNull()?.let { return it.takeIf { number -> number in 1..64 } }
         return SIGNALS[text.removePrefix("SIG")]
     }
 
     fun exitOutcome(status: Int, lastLine: String?): Outcome {
-        if (status in 125..127) {
+        if (status in 126..127) {
             lastLine?.trim()?.let(::schemaJson)?.let(::errorOf)?.let { return Outcome.Failed(it.code, it.message) }
         }
         val signal = (status - 128).takeIf { status > 128 && it <= 64 }
