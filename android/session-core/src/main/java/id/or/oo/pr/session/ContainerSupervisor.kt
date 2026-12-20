@@ -190,7 +190,7 @@ class ContainerSupervisor(
                 update(it, it.record.copy(desired = Desired.STOP, observation = Observation.DRAINING))
             }
         } ?: return StopResult.NotRunning
-        signalMain(run, ContainerLaunch.SIGTERM)
+        signalMain(run, run.stopSignal)
         if (exited(run, graceMs ?: run.graceMs)) return end(alias, run, Outcome.Stopped)
         signalMain(run, ContainerLaunch.SIGKILL)
         if (exited(run, killWaitMs)) return end(alias, run, Outcome.Killed)
@@ -210,7 +210,7 @@ class ContainerSupervisor(
     private fun signalMain(run: Run, number: Int) {
         val main = run.record.main ?: return
         val stat = proc.stat(main.pid) ?: return
-        if (startTime(stat) != main.start || parentPid(stat) != run.process.pid) return
+        if (startTime(stat) != main.start && parentPid(stat) != run.process.pid) return
         signal(main.pid, number)
     }
 
