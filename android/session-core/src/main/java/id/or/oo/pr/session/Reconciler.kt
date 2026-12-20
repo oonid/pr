@@ -26,7 +26,7 @@ class Reconciler(
                 results += when {
                     boot != null && record.bootId != null && record.bootId != boot -> interrupt(record, ExitContext.Reboot)
                     survives(record) -> Reconciled.Unresolved(record)
-                    else -> interrupt(record, exits.filter { it.pid == record.app.pid && true }.minByOrNull { it.timestamp })
+                    else -> interrupt(record, exits.filter { it.pid == record.app.pid && it.timestamp >= record.requestedAt }.maxByOrNull { it.timestamp })
                 }
             }
             store.prune(alias)
