@@ -17,5 +17,5 @@ fun observe(recorded: ProcessIdentity, uid: Int, proc: ProcFs): Seen {
     val owner = realUid(status) ?: return Seen.UNKNOWN
     if (start != recorded.start || owner != uid) return Seen.REUSED
     val state = processState(stat)
-    return if (state == 'Z') Seen.ZOMBIE else Seen.SAME
+    return if (state == 'Z' || state == 'X') Seen.ZOMBIE else Seen.SAME
 }
