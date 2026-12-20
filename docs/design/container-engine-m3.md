@@ -113,6 +113,13 @@ data class StartOptions(
 Names are candidates; the shape is what matters. One main instance per alias: `start` on an
 alias that is `starting`, `live` or `draining` returns `AlreadyRunning` with its instance id.
 
+As built (step 3, PR #94): the supervisor is owned by `App`, not by `SessionHost`. `start`, `stop` and
+`stopAll` are suspend functions; `status` returns the record and the last 4 KiB of the log.
+Reconciliation runs from `App.onCreate` through `Reconciler` rather than a supervisor method.
+`StartResult.Failed` carries pr-cli's code, or one of the supervisor's own: `INVALID_NAME`,
+`PLAN_UNREADABLE`, `STOP_SIGNAL_UNSUPPORTED`, `SPAWN_FAILED`, `RECORD_UNWRITABLE`, or `PLAN_CANCELLED` when the caller is
+cancelled while the plan is read.
+
 ### 5.2 How it starts
 
 1. Under the alias's in-process lock, write the runtime record (§7) with `desired: run`,
@@ -176,6 +183,9 @@ The supervisor waits for its child (the tracer) and records its status:
 Whether the exit followed a stop request is recorded beside it (`after_stop: true`, and which
 step of §6.1 it followed).
 
+As built (step 3): the outcome says it instead. A run that ends during a stop is `stopped` (within
+the grace) or `killed` (after SIGKILL), and its exit status is not kept.
+
 ### 6.3 Signalling safely
 
 Every signal to a guest process goes through one function that rereads `/proc/<pid>/stat` and
@@ -216,6 +226,9 @@ once to `.log.1` (so at most 2 MiB per run). The reader thread never blocks the 
 write fails, output is dropped and the failure counted in the record. `status` returns the last
 lines; the whole file is readable for the UI later.
 
+As built (step 3): the count of dropped bytes stays in memory (`ContainerLog.dropped`); the record
+does not carry it yet.
+
 ## 9. Reconciliation on app start
 
 `reconcile()` runs once per app process, off the main thread, before the supervisor accepts a
@@ -241,6 +254,10 @@ non-empty. The supervisor's `running` flow joins them: the service starts when t
 container starts and stops when the last one ends. The notification counts containers with the
 sessions. The "keep CPU awake" toggle covers them as it covers sessions. Stopping the service
 never stops a container (C1); only the supervisor does.
+
+As built (step 3): the app feeds `ContainerSupervisor.running` to `SessionManager.setManaged`, which
+merges it into `running` (one entry per name), and End All reaches the supervisor through
+`SessionManager.onEndAll`, which calls `stopAll`.
 
 ## 11. Testing (repository policy)
 
