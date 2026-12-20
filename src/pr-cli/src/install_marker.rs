@@ -76,7 +76,14 @@ impl InstallMarker {
     }
 }
 
-pub const BACKUP_RUNNING: &str = "backup running";
+pub const IN_USE: &str = "in use";
+
+pub fn in_use_message(name: &str) -> String {
+    format!(
+        "'{}' is in use: a session, a running container, a test or a backup holds it. Stop it and try again.",
+        name
+    )
+}
 
 pub struct ContainerLock {
     _file: File,
@@ -98,11 +105,8 @@ impl ContainerLock {
             if e != BUSY {
                 return e;
             }
-            crate::shared::msg_error(&format!(
-                "a backup of '{}' is running; try again once it finishes.",
-                name
-            ));
-            BACKUP_RUNNING.to_string()
+            crate::shared::msg_error(&in_use_message(name));
+            IN_USE.to_string()
         })
     }
 }
@@ -367,6 +371,14 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(parent);
+    }
+
+    #[test]
+    fn the_in_use_message_names_every_kind_of_holder() {
+        assert_eq!(
+            in_use_message("box"),
+            "'box' is in use: a session, a running container, a test or a backup holds it. Stop it and try again."
+        );
     }
 
     #[test]

@@ -4489,7 +4489,7 @@ mod tests {
             let result = install_oci_container("box", || Ok(()));
 
             drop(backup);
-            assert_eq!(result, Err("backup running".to_string()));
+            assert_eq!(result, Err("in use".to_string()));
             assert!(dir.join("rootfs/kept").is_file());
             assert_eq!(
                 pending_install(&containers, "box"),

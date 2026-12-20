@@ -1238,6 +1238,28 @@ mod tests {
     }
 
     #[test]
+    fn command_test_refuses_a_container_held_exclusive() {
+        let _guard = env_lock().lock().expect("lock env");
+        let tmp_dir = unique_temp_dir("pr-cli-cmd-test-busy");
+        let prefix = tmp_dir.join("usr");
+        let legacy_rootfs = prefix.join("var/lib/pr/installed-rootfs/debian");
+        fs::create_dir_all(&legacy_rootfs).expect("create installed rootfs");
+        std::env::set_var("APP_PREFIX", prefix.to_string_lossy().to_string());
+
+        let held = crate::install_marker::ContainerLock::exclusive(&legacy_rootfs, "debian")
+            .expect("exclusive")
+            .expect("held");
+        assert_eq!(
+            command_test("debian", Some("unknown-suite"), false),
+            Err("busy".to_string())
+        );
+        drop(held);
+
+        std::env::remove_var("APP_PREFIX");
+        let _ = fs::remove_dir_all(tmp_dir);
+    }
+
+    #[test]
     fn parse_tap_handles_entries_without_test_name() {
         let tap = "ok 1\nnot ok 2\n";
         let result = parse_tap(tap);
