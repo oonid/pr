@@ -21,11 +21,11 @@ class ContainerLog(private val file: File, private val limit: Long = LIMIT, priv
             if (closed) return
             for (i in offset until offset + length) {
                 tail.addLast(bytes[i])
-                if (tail.size > tailLimit + 1) tail.removeFirst()
+                if (tail.size > tailLimit) tail.removeFirst()
             }
             try {
                 if (out == null) size = file.length()
-                if (size > 0 && size + length > limit) rotate()
+                if (size + length > limit) rotate()
                 val stream = out ?: FileOutputStream(file, true).also { out = it }
                 stream.write(bytes, offset, length)
                 size += length
