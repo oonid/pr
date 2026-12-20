@@ -178,6 +178,108 @@ fn exit_case_failure(name: &str, want: i32, got: Option<i32>) -> Option<String> 
     }
 }
 
+const TRACER_KILL_CASE: &str = "a killed tracer takes its tracees with it";
+
+fn tracer_of(status: &str) -> Option<u32> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("TracerPid:"))
+        .and_then(|value| value.trim().parse().ok())
+}
+
+fn proc_identity(stat: &str) -> Option<(char, u64)> {
+    let (_, after) = stat.rsplit_once(')')?;
+    let fields: Vec<&str> = after.split_whitespace().collect();
+    let state = fields.first()?.chars().next()?;
+    let start = fields.get(19)?.parse().ok()?;
+    Some((state, start))
+}
+
+fn survivors(recorded: &[(u32, u64)], current: impl Fn(u32) -> Option<String>) -> Vec<u32> {
+    recorded
+        .iter()
+        .filter(|(pid, start)| {
+            matches!(
+                current(*pid).as_deref().and_then(proc_identity),
+                Some((state, now)) if now == *start && state != 'Z' && state != 'X'
+            )
+        })
+        .map(|(pid, _)| *pid)
+        .collect()
+}
+
+fn wait_for<T>(limit: std::time::Duration, mut probe: impl FnMut() -> Option<T>) -> Option<T> {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        if let Some(value) = probe() {
+            return Some(value);
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn proc_stat(pid: u32) -> Option<String> {
+    fs::read_to_string(format!("/proc/{}/stat", pid)).ok()
+}
+
+fn tracees(tracer: u32) -> Vec<(u32, u64)> {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| {
+            fs::read_to_string(format!("/proc/{}/status", pid))
+                .ok()
+                .and_then(|status| tracer_of(&status))
+                == Some(tracer)
+        })
+        .filter_map(|pid| Some((pid, proc_identity(&proc_stat(pid)?)?.1)))
+        .collect()
+}
+
+fn tracer_kill_failure(rootfs: &str) -> Option<String> {
+    let mut child = match proot_command(rootfs, "sleep 30 & exec sleep 31", false)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => return Some(format!("{}: proot spawn: {}", TRACER_KILL_CASE, error)),
+    };
+    let tracer = child.id();
+    let traced = wait_for(std::time::Duration::from_secs(10), || {
+        let found = tracees(tracer);
+        (found.len() >= 2).then_some(found)
+    })
+    .unwrap_or_else(|| tracees(tracer));
+    let _ = child.kill();
+    let _ = child.wait();
+    if traced.is_empty() {
+        return Some(format!("{}: proot traced no process", TRACER_KILL_CASE));
+    }
+    let gone = wait_for(std::time::Duration::from_secs(2), || {
+        survivors(&traced, proc_stat).is_empty().then_some(())
+    });
+    if gone.is_some() {
+        return None;
+    }
+    let left = survivors(&traced, proc_stat);
+    for pid in &left {
+        unsafe { libc::kill(*pid as libc::pid_t, libc::SIGKILL) };
+    }
+    Some(format!(
+        "{}: {} of {} tracees still running 2 s after SIGKILL to proot",
+        TRACER_KILL_CASE,
+        left.len(),
+        traced.len()
+    ))
+}
+
 fn run_exit_suite(rootfs: &str) -> TapResult {
     msg_status("Running test suite: exit...");
     let mut result = TapResult {
@@ -186,6 +288,17 @@ fn run_exit_suite(rootfs: &str) -> TapResult {
         skipped: 0,
         failures: Vec::new(),
     };
+    let mut record = |name: &str, failure: Option<String>| match failure {
+        None => {
+            result.passed += 1;
+            println!("  \x1b[32m✓\x1b[0m {}", name);
+        }
+        Some(failure) => {
+            result.failed += 1;
+            println!("  \x1b[31m✗\x1b[0m {}", failure);
+            result.failures.push(format!("exit: {}", failure));
+        }
+    };
     for (name, cmd, want) in EXIT_CASES {
         let got = proot_command(rootfs, cmd, false)
             .stdout(Stdio::null())
@@ -193,18 +306,9 @@ fn run_exit_suite(rootfs: &str) -> TapResult {
             .status()
             .ok()
             .and_then(|status| status.code());
-        match exit_case_failure(name, want, got) {
-            None => {
-                result.passed += 1;
-                println!("  \x1b[32m✓\x1b[0m {}", name);
-            }
-            Some(failure) => {
-                result.failed += 1;
-                println!("  \x1b[31m✗\x1b[0m {}", failure);
-                result.failures.push(format!("exit: {}", failure));
-            }
-        }
+        record(name, exit_case_failure(name, want, got));
     }
+    record(TRACER_KILL_CASE, tracer_kill_failure(rootfs));
     println!(
         "{} passed, {} failed, {} skipped",
         result.passed, result.failed, result.skipped
@@ -560,6 +664,62 @@ mod tests {
         );
         let wants: Vec<i32> = EXIT_CASES.iter().map(|c| c.2).collect();
         assert_eq!(wants, vec![3, 128 + 9, 128 + 15, 0]);
+    }
+
+    fn stat_line(pid: u32, comm: &str, state: char, start: u64) -> String {
+        let mut fields = vec![state.to_string(), "1".to_string()];
+        fields.extend((2..19).map(|i| i.to_string()));
+        fields.push(start.to_string());
+        fields.extend(["0", "0"].map(String::from));
+        format!("{} ({}) {}", pid, comm, fields.join(" "))
+    }
+
+    #[test]
+    fn a_status_names_its_tracer() {
+        assert_eq!(
+            tracer_of("Name:\tsleep\nTracerPid:\t4321\nUid:\t1\n"),
+            Some(4321)
+        );
+        assert_eq!(tracer_of("Name:\tsleep\nTracerPid:\t0\n"), Some(0));
+        assert_eq!(tracer_of("Name:\tsleep\n"), None);
+    }
+
+    #[test]
+    fn a_stat_line_gives_state_and_start_time() {
+        assert_eq!(
+            proc_identity(&stat_line(7, "sleep", 'S', 81099641)),
+            Some(('S', 81099641))
+        );
+        assert_eq!(
+            proc_identity(&stat_line(7, "a) Z (b", 'R', 5)),
+            Some(('R', 5))
+        );
+        assert_eq!(proc_identity("7 (sleep) S 1 2"), None);
+        assert_eq!(proc_identity("garbage"), None);
+    }
+
+    #[test]
+    fn only_the_same_live_process_survives() {
+        let recorded = [(10, 100), (11, 200), (12, 300), (13, 400), (14, 500)];
+        let current = |pid: u32| match pid {
+            10 => Some(stat_line(10, "sleep", 'S', 100)),
+            12 => Some(stat_line(12, "sleep", 'S', 999)),
+            13 => Some(stat_line(13, "sleep", 'Z', 400)),
+            14 => Some(stat_line(14, "sleep", 'X', 500)),
+            _ => None,
+        };
+        assert_eq!(survivors(&recorded, current), vec![10]);
+    }
+
+    #[test]
+    fn waiting_stops_at_the_first_answer_or_the_limit() {
+        let mut calls = 0;
+        let got = wait_for(std::time::Duration::from_secs(5), || {
+            calls += 1;
+            (calls == 3).then_some(calls)
+        });
+        assert_eq!(got, Some(3));
+        assert_eq!(wait_for(std::time::Duration::ZERO, || None::<()>), None);
     }
 
     #[test]

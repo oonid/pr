@@ -45,7 +45,8 @@ below, its row in §13 and the review items it settles in §15. Whether and how 
 | A1 — direct launch harness | Done 2026-12-13 (requests 007–009) | `docs/plans/container-engine-a1.md` § A1 outcome: direct launch (explicit argv, cwd, env) matches `login --isolated` for BusyBox (canonical prefix), Python and nginx with no binds; scratch and distroless run without a shell; no app marker readable; proot's `PROOT_*` variables reach the guest. Found: hard-linked programs fail with the app's `/data/user/0` prefix (#78, fixed on `main` by PR #81, checked in requests 010–011); setpriv-style privilege drops need capability tracking in fake root; PostgreSQL stops at `shmget` (ENOSYS, ENOSPC with `--sysvipc`) |
 | M2 — structured foreground launch | Done 2026-12-14 (PRs #85–#88; requests 012–014) | `docs/design/container-engine-m2.md`, `docs/plans/container-engine-m2.md` § Request 014: `pr-cli launch` (hidden) starts an OCI container's program from its image config without a shell, with the guest-only environment (proot `--guest-env-fd`; no `PROOT_*` in the guest), typed failures and bind kinds; BusyBox, Python, nginx (entrypoint, SIGQUIT) and distroless pass on the device in the app context; the app's Test stays 91/91. Open after M2: §12 of the design |
 | C1 — lifecycle observation probe | Done 2026-12-20 (requests 015 and 016): containers live as long as the app process; a killed tracer leaves its guests running untraced | `docs/plans/container-engine-c1.md` |
-| M3–M7 | Not started; M3 is designed from C1 | §13 |
+| M3a — supervised lifecycle | In progress: design agreed 2026-12-20 (PR #90); step 1, proot `PTRACE_O_EXITKILL` | `docs/plans/container-engine-m3.md` |
+| M3b–M7 | Not started; M3b (locks, `exec`, races) is designed after M3a's device results | §13 |
 
 **Install inspection on `main`.** `pr-cli inspect-install <alias> --json` is read-only. It
 reports `ready`, `busy`, `interrupted` or `absent` for an alias across the OCI and legacy

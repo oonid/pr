@@ -1041,3 +1041,22 @@ it. `launch_process()` (`tracee/event.c`) then starts the program with
 settings from it, as before; the loader only steps over the environment block on the stack.
 Without the option the program still inherits proot's environment, so `pr-cli login` is
 unchanged. `pr-cli launch` uses it (`docs/plans/container-engine-m2.md`, step 3).
+
+## 38. Tracees die with the tracer (`PTRACE_O_EXITKILL`)
+
+Upstream proot, Termux's and ours set `TRACESYSGOOD`, `TRACEFORK`, `TRACEVFORK`,
+`TRACEVFORKDONE`, `TRACEEXEC`, `TRACECLONE` and `TRACEEXIT` (and `TRACESECCOMP` where it works),
+never `EXITKILL`. `--kill-on-exit` ends the remaining tracees only when proot gets to run its own
+exit path. When proot itself was killed (SIGKILL from the app's End escalation, a crash, the
+low-memory killer choosing it), the kernel detached its tracees and they kept running, untraced,
+reparented to init: no path translation, no fake root, no SIGSYS handling, and no longer the
+app's descendants. The container engine's C1 probe saw nginx keep serving that way after its
+proot was SIGKILLed (`docs/plans/container-engine-c1.md`, request 015).
+
+`default_ptrace_options` (`tracee/event.c`) now includes `PTRACE_O_EXITKILL` (Linux 3.8; defined
+in `compat.h` for older headers), so the kernel SIGKILLs every tracee when proot dies. The options
+are copied to every auto-attached child, so the whole tree is covered. A guest's own `ptrace`
+is emulated (`ptrace/ptrace.c` keeps its options in `as_ptracee.options`) and never reaches the
+kernel, so a guest cannot clear the option. proot's orderly exit is unchanged: it still waits
+for, or with `--kill-on-exit` kills, the remaining tracees itself. The `exit` suite's fifth case
+covers it.

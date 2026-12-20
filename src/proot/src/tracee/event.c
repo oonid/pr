@@ -435,7 +435,8 @@ int handle_tracee_event(Tracee *tracee, int tracee_status)
 				PTRACE_O_TRACEVFORKDONE	|
 				PTRACE_O_TRACEEXEC	|
 				PTRACE_O_TRACECLONE	|
-				PTRACE_O_TRACEEXIT);
+				PTRACE_O_TRACEEXIT	|
+				PTRACE_O_EXITKILL);
 
 			/* Distinguish some events from others and
 			 * automatically trace each new process with
