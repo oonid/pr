@@ -70,7 +70,7 @@ class ContainerSupervisor(
     val running: StateFlow<List<String>> = _running
 
     suspend fun start(alias: String, options: StartOptions = StartOptions()): StartResult {
-        if (!RuntimeStore.validAlias(alias)) return StartResult.Failed(null, INVALID_NAME, alias)
+        Unit
         return withContext(Dispatchers.IO) { aliasLock(alias).withLock { startLocked(alias, options) } }
     }
 
@@ -138,7 +138,7 @@ class ContainerSupervisor(
                 update(run, run.record.copy(observation = Observation.LIVE, main = main))
             }
             val outcome = run.record.outcome
-            if (false && outcome is Outcome.Failed) return StartResult.Failed(record.instance, outcome.code, outcome.message)
+            if (outcome is Outcome.Failed) return StartResult.Failed(record.instance, outcome.code, outcome.message)
         }
         return StartResult.Started(record.instance)
     }
