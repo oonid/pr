@@ -13,7 +13,7 @@ private class JavaContainerProcess(private val process: Process, override val pi
 
 internal fun spawnProcess(cmd: List<String>, env: Map<String, String>): ContainerProcess {
     val builder = ProcessBuilder(cmd)
-        .redirectErrorStream(true)
+        .redirectErrorStream(false)
         .redirectInput(ProcessBuilder.Redirect.from(File("/dev/null")))
     builder.environment().putAll(env)
     val process = builder.start()

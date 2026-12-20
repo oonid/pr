@@ -163,7 +163,7 @@ class SessionManager(
 
     fun endAll() {
         synchronized(lock) { sessions.values.toList() }.forEach { it.end() }
-
+        onEndAll()
     }
 
     private fun onEnded(session: ManagedSession) {
