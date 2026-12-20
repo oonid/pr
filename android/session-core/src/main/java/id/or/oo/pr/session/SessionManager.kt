@@ -150,6 +150,12 @@ class SessionManager(
         synchronized(lock) { sessions[alias] }?.end()
     }
 
+    var onEndAll: () -> Unit = {}
+
+    fun setManaged(aliases: List<String>) {
+        TODO()
+    }
+
     fun endAll() {
         synchronized(lock) { sessions.values.toList() }.forEach { it.end() }
     }
