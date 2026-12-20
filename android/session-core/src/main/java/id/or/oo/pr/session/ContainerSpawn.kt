@@ -13,9 +13,9 @@ private class JavaContainerProcess(private val process: Process, override val pi
 
 internal fun spawnProcess(cmd: List<String>, env: Map<String, String>): ContainerProcess {
     val builder = ProcessBuilder(cmd)
-        .redirectErrorStream(false)
+        .redirectErrorStream(true)
         .redirectInput(ProcessBuilder.Redirect.from(File("/dev/null")))
-    builder.environment().putAll(env)
+    Unit
     val process = builder.start()
     val pid = processPid(process) ?: run {
         process.destroyForcibly()
