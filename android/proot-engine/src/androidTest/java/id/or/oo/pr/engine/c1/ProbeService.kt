@@ -130,7 +130,7 @@ class ProbeService : Service() {
                     A1Harness.http(PORT),
                 )
             }
-            "tree" -> launch("tree", BUSYBOX, listOf("--", "sh", "-c", "sleep 3600 & exec sleep 3601"))
+            "tree" -> launch("tree", BUSYBOX, listOf("--bind", "dev-basic", "--", "sh", "-c", "sleep 3600 & exec sleep 3601"))
             "short" -> launch("short", BUSYBOX, listOf("--", "sh", "-c", "sleep 5; exit 7"))
             "lock" -> {
                 Thread { launch("lock", BUSYBOX, listOf("--", "flock", "/tmp/c1.lock", "sleep", "3600")) }.start()
@@ -184,12 +184,31 @@ class ProbeService : Service() {
             return
         }
         record("pty", pid, argv.drop(1))
-        Thread {
+        val output = StringBuffer()
+        val reader = Thread {
             val buffer = ByteArray(4096)
-            while (PtyNative.read(fd, buffer, 0, buffer.size) > 0) Unit
+            while (true) {
+                val n = PtyNative.read(fd, buffer, 0, buffer.size)
+                if (n <= 0) break
+                output.append(String(buffer, 0, n))
+                if (output.length > 8192) output.delete(0, output.length - 4096)
+                if (output.contains(PTY_ANSWER)) {
+                    journal.write("pty_answered", mapOf("role" to "pty", "pid" to pid, "service_pid" to myPid))
+                    output.setLength(0)
+                }
+            }
+        }.apply { start() }
+        Thread {
+            Thread.sleep(2_000)
+            val question = "echo c1-pty-\$((6*7))\n".toByteArray()
+            PtyNative.write(fd, question, 0, question.size)
         }.start()
         val code = PtyNative.waitPidBlocking(pid)
-        journal.write("exited", mapOf("role" to "pty", "pid" to pid, "code" to code, "service_pid" to myPid))
+        reader.join(1_000)
+        journal.write(
+            "exited",
+            mapOf("role" to "pty", "pid" to pid, "code" to code, "service_pid" to myPid, "output" to output.toString().takeLast(1000)),
+        )
         PtyNative.close(fd)
         tracers.remove("pty", pid)
     }
@@ -330,7 +349,8 @@ class ProbeService : Service() {
         private const val NGINX = "a1-nginx"
         private const val PYTHON = "a1-python"
         private val LOCK_CHECK = listOf("--", "flock", "-n", "/tmp/c1.lock", "true")
-        private const val PIDFD = "import os;fd=os.pidfd_open(os.getpid());os.close(fd);print('pidfd_open ok')"
+        private const val PTY_ANSWER = "c1-pty-42"
+        private const val PIDFD ="import os;fd=os.pidfd_open(os.getpid());os.close(fd);print('pidfd_open ok')"
 
         private val NGINX_CONF = """
             worker_processes 1;

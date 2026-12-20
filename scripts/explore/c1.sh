@@ -9,7 +9,7 @@ SCENARIOS=nginx,tree,short,pty,lock,pidfd
 PORT=8083
 HERE=$(cd "$(dirname "$0")/../.." && pwd)
 APK="$HERE/android/proot-engine/build/outputs/apk/androidTest/debug/proot-engine-debug-androidTest.apk"
-PATHS="none kill-guest kill-tracer stop-service kill-app force-stop"
+PATHS="none kill-guest kill-tracer stop-service background kill-app force-stop"
 OUT=${1:-}
 if [ -z "$OUT" ]; then
     echo "usage: scripts/explore/c1.sh <output-dir> <command> [argument]" >&2
@@ -41,7 +41,7 @@ step() {
 
 app_user() {
     local uid
-    uid=$(adb shell dumpsys package "$PKG" </dev/null | grep -m1 -o 'userId=[0-9]*' | cut -d= -f2)
+    uid=$(adb shell dumpsys package "$PKG" </dev/null | grep -m1 -o -E '(userId|appId)=[0-9]+' | cut -d= -f2)
     echo "u0_a$((uid - 10000))"
 }
 
@@ -63,11 +63,29 @@ serving() {
     adb forward tcp:$PORT tcp:$PORT >/dev/null && curl -s -m 3 -o /dev/null -w '%{http_code}\n' "http://127.0.0.1:$PORT/" || echo "no answer"
 }
 
+frozen() {
+    local pid group
+    pid=$(adb shell pidof "$PKG" </dev/null | tr -d '\r')
+    if [ -z "$pid" ]; then
+        echo "no app process"
+        return 0
+    fi
+    group=$(adb shell cat /proc/"$pid"/cgroup </dev/null | tr -d '\r' | sed -n 's/^0:://p')
+    echo "pid $pid cgroup $group"
+    adb shell cat "/sys/fs/cgroup$group/cgroup.freeze" </dev/null
+}
+
+background() {
+    adb shell am stopservice -n "$SERVICE" </dev/null
+    adb shell input keyevent KEYCODE_HOME </dev/null
+}
+
 snapshot() {
     local label=$1
     step "processes $label" processes
     step "tracers $label" tracers
     step "nginx $label" serving
+    step "frozen $label" frozen
 }
 
 run_facts() {
@@ -113,6 +131,7 @@ run_apply() {
         kill-guest) step "apply kill-guest" service KILL --es target guest:tree ;;
         kill-tracer) step "apply kill-tracer" service KILL --es target tracer:nginx ;;
         stop-service) step "apply stop-service" adb shell am stopservice -n "$SERVICE" ;;
+        background) step "apply background" background ;;
         kill-app) step "apply kill-app" as_test kill -9 "$(adb shell pidof "$PKG" </dev/null | tr -d '\r')" ;;
         force-stop) step "apply force-stop" adb shell am force-stop "$PKG" ;;
         *) echo "unknown path: $1" >&2; return 2 ;;

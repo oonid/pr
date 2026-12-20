@@ -43,9 +43,9 @@ Scenarios, each one `pr-cli launch` (`ProcessBuilder`, as the app starts command
 | Scenario | Command | Learns |
 |----------|---------|--------|
 | `nginx` | nginx through its entrypoint, `--bind dev-basic`, 127.0.0.1:8083 | a service: readiness, and whether it keeps serving after each stop path |
-| `tree` | `sh -c 'sleep 3600 & exec sleep 3601'` | a guest tree with a grandchild: orphaned descendants |
+| `tree` | `sh -c 'sleep 3600 & exec sleep 3601'`, `--bind dev-basic` (015 ran it without) | a guest tree with a grandchild: orphaned descendants |
 | `short` | `sh -c 'sleep 5; exit 7'` | a natural exit: the wait result the app gets (7) |
-| `pty` | `launch a1-busybox -- sh` under a PTY (`PtyNative`, as the app's terminals) | the terminal path |
+| `pty` | `launch a1-busybox -- sh` under a PTY (`PtyNative`, as the app's terminals); after 2 s it types `echo c1-pty-$((6*7))` and logs `pty_answered` when `c1-pty-42` comes back | the terminal path |
 | `lock` | `flock /tmp/c1.lock sleep 3600`, then a second launch with `flock -n` (expect 1) | whether a guest-held lock outlives the app process with its holder |
 | `lockcheck` | `flock -n /tmp/c1.lock true` | after a stop path: 0 = free, 1 = still held |
 | `pidfd` | Python: `os.pidfd_open(os.getpid())` | whether the app's seccomp filter allows `pidfd_open` (a tracee inherits the app's filter) |
@@ -63,8 +63,8 @@ Journal events:
 `scripts/explore/c1.sh <out> cycle <path>` runs one stop path:
 1. clean up;
 2. start the activity and every scenario;
-3. snapshot: the service's own snapshot, `ps` for the app's UID, `TracerPid` per process, and
-   whether nginx answers;
+3. snapshot: the service's own snapshot, `ps` for the app's UID, `TracerPid` per process,
+   whether nginx answers, and the app's `cgroup.freeze`;
 4. apply the path;
 5. snapshot after 5 s and again after 60 s;
 6. start the service again (`lockcheck`), so it reconciles the journal and logs `exit_info`;
@@ -80,6 +80,7 @@ Journal events:
 | `kill-guest` | `KILL guest:tree` | terminate just a guest child |
 | `kill-tracer` | `KILL tracer:nginx` | terminate just a tracer |
 | `stop-service` | `am stopservice` (the process stays) | stop the foreground service |
+| `background` | `am stopservice`, then the Home key: the process becomes cached | (added after 015) |
 | `kill-app` | `run-as … kill -9 <app pid>` | terminate just the app process |
 | `force-stop` | `am force-stop` | force stop |
 | swipe | `begin swipe`, the operator swipes the probe away in recents, `end swipe` | swipe the UI |
@@ -87,4 +88,61 @@ Journal events:
 
 ## Results
 
-Recorded from the device request.
+### Request 015 (2026-12-20, Android 17, SDK 37, commit `bd92323`)
+
+Steps 1–9 ran, the six adb cycles and the two manual ones; every cycle took 99–101 s and left
+no process behind. The journal has 1,033 lines. The app `id.or.oo.pr` was not touched. The
+operator fixed one line of `c1.sh` locally before step 4 (Android 17 prints `appId=`, not
+`userId=`); that fix is now in the repository.
+
+Each container is a `libproot.so` tracer, a direct child of the app process, with its guests
+traced by it. Before every stop path there were three (`tree`, `lock`, `nginx`), and nginx
+answered.
+
+| Path | Guests afterwards | nginx | `lock` released | App's evidence |
+|------|-------------------|-------|-----------------|----------------|
+| `none` | all running | 200 | no | `short` exited 7, `pidfd` 0, contender 1 |
+| `kill-guest` | `tree`'s container ended (see below), the others running | 200 | no | `tree` exited 137, proot: `vpid 1: terminated with signal 9` |
+| `kill-tracer` | **nginx master and worker still running, untraced, PPID 1** | **200** | no | `nginx` exited 137 |
+| `stop-service` | all running, in the same process | 200 | no | `service_destroyed`; `am stopservice` exits 255 although it worked |
+| `kill-app` | none, within 5 s | none | yes | `exit_info` reason 2 (signaled), status 9 |
+| `force-stop` | none, within 5 s | none | yes | `exit_info` reason 10, `[FORCE STOP] … due to from pid N`; no callback |
+| swipe | all running (the process stays, importance 125) | 200 | no | `task_removed` |
+| Task Manager | none (first look ~14 s after) | none | yes | `exit_info` reason 10, `[STOP APP] fully stop … by user request`; no callback |
+
+What this answers:
+1. **A container lives as long as the app process, not the service.** Stopping the service,
+   or the user swiping the task away, leaves every guest running. Anything that ends the
+   process ends them all, even a plain `kill -9` sent from outside the system: Android then
+   kills the app's whole process group. A guest-held `flock` is released with it.
+2. **A tracer's death lets its guests escape.** After SIGKILL to nginx's proot, nginx is
+   reparented to init, has `TracerPid: 0`, and keeps serving: outside proot's path translation,
+   fake root and seccomp handling, and no longer a child of the app. Only the end of the app
+   process removed it. proot does not set `PTRACE_O_EXITKILL`
+   (`src/proot/src/tracee/event.c`, `default_ptrace_options`), which makes the kernel kill
+   every tracee when its tracer dies.
+3. **Killing a guest's main process ends the container**: proot exits 128+9 and says so on
+   stderr. The app gets that as the wait result of the process it started.
+4. **Task Manager Stop and force stop give no callback.** The only evidence is
+   `ApplicationExitInfo` on the next start, which tells them apart by its description. A swipe
+   gives `onTaskRemoved` and nothing else.
+5. **PID identity:** 747 `previous` re-checks, all `GONE` and none `REUSED`. Every cycle ends in
+   a force stop, so this shows the check reports no false survivors, not that it catches one.
+6. The app's seccomp filter allows `pidfd_open` (`pidfd` exited 0 in all 8 cycles). Every
+   process runs as `untrusted_app_34` with seccomp mode 2.
+7. nginx answered 205 ms after `launch` started, in every cycle.
+
+What it left open:
+- **`pty` exited 125 within ~15 ms in all 8 cycles**, a `pr-cli launch` failure before proot
+  started. The probe discarded the terminal's output, so the error code is unknown. It now
+  keeps it, and checks that the shell answers an `echo` through the terminal.
+- **`kill-guest` never hit a grandchild.** Without a `/dev` bind, busybox `sh` cannot open
+  `/dev/null` for the background job (`can't open '/dev/null'`), so `sleep 3600` never ran:
+  it stayed a zombie under `sleep 3601`, and the KILL picked the main process. `tree` now
+  launches with `--bind dev-basic`. Plain `launch` without a `/dev` bind is not enough for a
+  shell script with `&`; M3 or M4 should decide the default binds.
+- **A backgrounded app.** In `stop-service` the activity stayed in front, so the process never
+  became cached. Android's cached-app freezer and the low-memory killer act on cached
+  processes, so this is the case where guests are frozen or killed with no user action. The
+  new `background` path stops the service and presses Home, and every snapshot now reads the
+  app's `cgroup.freeze`.
