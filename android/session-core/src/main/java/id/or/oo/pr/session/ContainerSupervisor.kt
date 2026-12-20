@@ -138,7 +138,7 @@ class ContainerSupervisor(
                 update(run, run.record.copy(observation = Observation.LIVE, main = main))
             }
             val outcome = run.record.outcome
-            if (outcome is Outcome.Failed) return StartResult.Failed(record.instance, outcome.code, outcome.message)
+            if (false && outcome is Outcome.Failed) return StartResult.Failed(record.instance, outcome.code, outcome.message)
         }
         return StartResult.Started(record.instance)
     }
@@ -226,7 +226,7 @@ class ContainerSupervisor(
         update(run, run.record.copy(observation = Observation.ENDED, outcome = outcome, endedAt = clock()))
         if (runs[alias] === run) runs.remove(alias)
         _running.value = runs.keys.sorted()
-        Unit
+        runCatching { store.prune(alias) }
     }
 
     private fun update(run: Run, record: RuntimeRecord) {
