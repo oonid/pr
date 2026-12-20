@@ -66,7 +66,7 @@ class RuntimeStore(private val root: File) {
         internal fun validAlias(name: String): Boolean {
             fun alphanumeric(c: Char) = c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9'
             return name.firstOrNull()?.let(::alphanumeric) == true &&
-                
+                !name.contains("..") &&
                 name.all { alphanumeric(it) || it in "_.+-" }
         }
     }

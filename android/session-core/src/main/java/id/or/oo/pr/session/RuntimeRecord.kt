@@ -85,7 +85,7 @@ object RuntimeRecordJson {
     private fun identityOf(json: JSONObject) = ProcessIdentity(json.getInt("pid"), json.getLong("start"))
 
     private fun outcomeJson(outcome: Outcome): JSONObject = when (outcome) {
-        is Outcome.Exited -> JSONObject().put("kind", "exited").put("code", outcome.code).put("signal", outcome.signal ?: JSONObject.NULL)
+        is Outcome.Exited -> JSONObject().put("kind", "exited").put("code", outcome.code).put("signal", JSONObject.NULL)
         is Outcome.Failed -> JSONObject().put("kind", "failed").put("code", outcome.code).put("message", outcome.message)
         Outcome.Stopped -> JSONObject().put("kind", "stopped")
         Outcome.Killed -> JSONObject().put("kind", "killed")
