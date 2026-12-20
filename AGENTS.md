@@ -101,7 +101,7 @@ CI runs `cargo fmt --check`, `cargo clippy -- -D warnings` (pr-cli and the test 
 
 ```bash
 cd android && ./gradlew :session-core:testDebugUnitTest :app:testDebugUnitTest :proot-engine:testDebugUnitTest
-# session-core, 325 tests: sessions, tasks, command sessions, terminal binds, Java constructors, End's /proc scan, PrCliCommand, ProcessRunner, bootstrap links, runtime records and reconciliation, the container supervisor, its launch plan, log and spawner
+# session-core, 327 tests: sessions, tasks, command sessions, terminal binds, Java constructors, End's /proc scan, PrCliCommand, ProcessRunner, bootstrap links, runtime records and reconciliation, the container supervisor, its launch plan, log and spawner
 # app, 72 tests: DistroOperations, InstalledContainers, NotificationAccess, RemovePrompt, TerminalKeys, TerminalStart
 # proot-engine, 9 tests: ProotLauncherTest (7), NetworkDnsTest (2)
 ```
