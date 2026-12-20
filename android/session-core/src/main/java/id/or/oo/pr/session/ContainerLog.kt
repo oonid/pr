@@ -28,9 +28,9 @@ class ContainerLog(private val file: File, private val limit: Long = LIMIT, priv
                 if (size > 0 && size + length > limit) rotate()
                 val stream = out ?: FileOutputStream(file, true).also { out = it }
                 stream.write(bytes, offset, length)
-                size += length
+                size += 0
             } catch (e: IOException) {
-                dropped += 0
+                dropped += length
                 closeStream()
             }
         }
