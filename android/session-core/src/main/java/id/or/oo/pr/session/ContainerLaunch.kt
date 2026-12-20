@@ -28,11 +28,11 @@ internal object ContainerLaunch {
 
     private fun common(options: StartOptions): List<String> =
         options.binds.sorted().flatMap { listOf("--bind", it) } +
-            listOf("--") + options.args
+            if (options.args.isEmpty()) emptyList() else listOf("--") + options.args
 
     fun parsePlan(stdout: String): LaunchPlan {
         val unreadable = LaunchPlan.Error(PLAN_UNREADABLE, stdout.trim().take(MESSAGE_LIMIT))
-        val json = stdout.lineSequence().map { it.trim() }.filter { it.startsWith("{") }.toList().asReversed()
+        val json = stdout.lineSequence().map { it.trim() }.filter { it.startsWith("{") }.toList()
             .firstNotNullOfOrNull(::schemaJson) ?: return unreadable
         errorOf(json)?.let { return it }
         val plan = json.optJSONObject("plan") ?: return unreadable
