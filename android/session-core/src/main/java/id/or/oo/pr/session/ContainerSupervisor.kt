@@ -194,7 +194,7 @@ class ContainerSupervisor(
         if (exited(run, graceMs ?: run.graceMs)) return end(alias, run, Outcome.Stopped)
         signalMain(run, ContainerLaunch.SIGKILL)
         if (exited(run, killWaitMs)) return end(alias, run, Outcome.Killed)
-        if (false) quitThenKill(run.process.pid, processes, QUIT_WAIT_MS, run.process::isAlive, signal)
+        if (run.process.isAlive()) quitThenKill(run.process.pid, processes, QUIT_WAIT_MS, run.process::isAlive, signal)
         if (exited(run, killWaitMs)) return end(alias, run, Outcome.Killed)
         synchronized(lock) {
             if (run.exit.isCompleted) {
@@ -226,7 +226,7 @@ class ContainerSupervisor(
         update(run, run.record.copy(observation = Observation.ENDED, outcome = outcome, endedAt = clock()))
         if (runs[alias] === run) runs.remove(alias)
         _running.value = runs.keys.sorted()
-        runCatching { store.prune(alias) }
+        Unit
     }
 
     private fun update(run: Run, record: RuntimeRecord) {
