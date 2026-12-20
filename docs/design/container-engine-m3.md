@@ -1,7 +1,7 @@
 # Design Spec: M3, supervised lifecycle
 
 **Date:** 2026-12-20
-**Branch:** `m3/design`, from `explore/container-engine` at `a9cc9be`
+**Branch:** `m3/design`, from `explore/container-engine` at `5c9ce69`
 **Inputs:** [exploration report](../container-engine-exploration.md) §9.1–§9.3, §9.5, §12 C and
 §13; [C1 plan and results](../plans/container-engine-c1.md) (requests 015 and 016, on PR #89);
 [M2 design](container-engine-m2.md).
