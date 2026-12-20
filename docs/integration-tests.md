@@ -4,7 +4,7 @@ Automated regression testing for proot behavior inside Linux distros (Alpine,
 Debian, etc.). A cross-compiled guest binary runs inside proot via `pr-cli test <distro>`,
 exercising syscall interception, filesystem virtualization, and toolchain support.
 
-Result: **55/55 pass** on Alpine and Ubuntu 26.04 (Android 16, 2026-10); **66/66** on Alpine and Ubuntu 26.04 (Android 17, 2026-11), counting the `readlink-isolated` pass; **68/68** on Alpine and Ubuntu 26.04 (Android 17, 2026-11-08) with the two gcc spawn tests; **69/69** on both with the fakeroot utimensat test (2026-11-08); **73/73** with the exit suite. **81/81** on Alpine and Ubuntu 26.04 (Android 17, 2026-11-21), run from the app's Test, with the syscalls suite (6) and the two new gcc tests. **90/90** on Alpine and Ubuntu 26.04 (Android 17, 2026-11-22), run from the app's Test, with the hardlink suite (9). **91/91** on Alpine and Ubuntu 26.04 (Android 17, 2026-11-29), run from the app's Test, with each container's own `/tmp`. That is 82 tests, 91 runs with the isolated readlink pass.
+Result: **55/55 pass** on Alpine and Ubuntu 26.04 (Android 16, 2026-10); **66/66** on Alpine and Ubuntu 26.04 (Android 17, 2026-11), counting the `readlink-isolated` pass; **68/68** on Alpine and Ubuntu 26.04 (Android 17, 2026-11-08) with the two gcc spawn tests; **69/69** on both with the fakeroot utimensat test (2026-11-08); **73/73** with the exit suite. **81/81** on Alpine and Ubuntu 26.04 (Android 17, 2026-11-21), run from the app's Test, with the syscalls suite (6) and the two new gcc tests. **90/90** on Alpine and Ubuntu 26.04 (Android 17, 2026-11-22), run from the app's Test, with the hardlink suite (9). **91/91** on Alpine and Ubuntu 26.04 (Android 17, 2026-11-29), run from the app's Test, with each container's own `/tmp`. That is 82 tests, 91 runs with the isolated readlink pass; the fifth exit case makes it 83 tests, 92 runs (not yet run on the device).
 
 ---
 
@@ -83,7 +83,7 @@ container removes it, once the killed Test's pid is no longer alive. Each contai
 | fakeroot | 8 | `geteuid() == 0` | fake_id0 chown and utimensat errors and owner mapping; seccomp `linkat` fallback |
 | syscalls | 6 | always | `openat2`, `fchmodat2` and `setxattrat` return ENOSYS (the first two also leave the file unchanged); `epoll_pwait2` above the syscall table still works; `renameat2` with `RENAME_NOREPLACE` never overwrites (EEXIST expected; ENOSYS accepted only as the safe answer); `faccessat2` with `AT_SYMLINK_NOFOLLOW` on a dangling symlink is 0 or ENOSYS, never ENOENT |
 | hardlink | 10 | always | link2symlink store in `/.l2s`: a basename with 9999 groups gives `EMLINK` and keeps the source; a stale data name is never overwritten; the 1000th group gets its own data; a link onto an existing name gives `EEXIST` and leaves the source a regular file; a failed `RENAME_NOREPLACE` keeps the count, a rename over a hard link drops one name, and unlinking the last name removes the data; renaming a hard link onto itself keeps the count; hard-linking a symlink copies the symlink and adds nothing to the store; `RENAME_EXCHANGE` keeps the count |
-| exit | 4 | always (run by pr-cli) | proot's exit status: a normal exit, a program killed by SIGKILL or SIGTERM, processes left behind |
+| exit | 5 | always (run by pr-cli) | proot's exit status: a normal exit, a program killed by SIGKILL or SIGTERM, processes left behind; and a SIGKILLed proot takes its tracees with it |
 
 ### Suite Details
 
@@ -267,7 +267,7 @@ everything afterwards.
 
 ---
 
-#### exit (4 tests, run by pr-cli)
+#### exit (5 tests, run by pr-cli)
 
 pr-cli starts proot with `/bin/sh -c '<case>'` and checks proot's exit status:
 
@@ -276,6 +276,10 @@ pr-cli starts proot with `/bin/sh -c '<case>'` and checks proot's exit status:
 3. **a program killed by SIGTERM exits 143**: `kill -TERM $$` gives 128 + 15
 4. **processes left behind do not change a clean exit**: `sleep 30 & exit 0` gives 0, although
    `--kill-on-exit` SIGKILLs the `sleep`
+5. **a killed tracer takes its tracees with it**: proot runs `sleep 30 & exec sleep 31`; pr-cli
+   finds both by `TracerPid`, SIGKILLs proot, and expects both gone (or zombies) within 2 s. Before
+   `PTRACE_O_EXITKILL` (proot-improvement §38) they kept running under init; pr-cli then kills them
+   so the case leaves nothing behind.
 
 Before proot took a signal into its exit status (proot-improvement §36), cases 2 and 3 gave 255, or
 the code of whatever process had last exited normally.

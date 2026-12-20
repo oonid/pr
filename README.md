@@ -145,7 +145,7 @@ adb shell run-as id.or.oo.pr files/usr/bin/pr-cli test alpine
 adb shell run-as id.or.oo.pr files/usr/bin/pr-cli test debian
 ```
 
-In the app, **Test** in an installed container's menu runs the same suite. **82 tests** across 14 suites: distro, clone, readlink, gcc, rust, git, pipe, general, ssh, chroot, fakeroot, syscalls, hardlink, exit; Test also runs readlink again under isolation, 91 results in all
+In the app, **Test** in an installed container's menu runs the same suite. **83 tests** across 14 suites: distro, clone, readlink, gcc, rust, git, pipe, general, ssh, chroot, fakeroot, syscalls, hardlink, exit; Test also runs readlink again under isolation, 91 results in all
 
 ## Project structure
 
