@@ -144,6 +144,11 @@ jobs:
         cd android
         ./gradlew :proot-engine:assembleDebugAndroidTest
 
+    - name: Build the session-core instrumented tests and the M3a harness
+      run: |
+        cd android
+        ./gradlew :session-core:assembleDebugAndroidTest
+
     - name: Build the unsigned release APK
       run: |
         cd android
