@@ -1,0 +1,335 @@
+package id.or.oo.pr.session
+
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayInputStream
+import java.io.IOException
+import java.io.InputStream
+import java.util.Collections
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
+
+class ContainerSupervisorTest {
+
+    @get:Rule
+    val folder = TemporaryFolder()
+
+    private class FakeProcess(override val pid: Int, text: String) : ContainerProcess {
+        private val status = CompletableFuture<Int>()
+        override val output: InputStream = ByteArrayInputStream(text.toByteArray())
+        override fun isAlive(): Boolean = !status.isDone
+        override fun waitFor(): Int = status.get()
+        fun exit(code: Int) {
+            status.complete(code)
+        }
+    }
+
+    private val store by lazy { RuntimeStore(folder.newFolder("pr-runtime")) }
+    private val proc = FakeProcFs(childrenFiles = true)
+    private val self = ProcessIdentity(4300, 40000)
+    private val tracer = ProcessIdentity(5000, 50000)
+    private val main = ProcessIdentity(5001, 50010)
+    private val now = 1797760000000L
+
+    private var planLines = listOf(plan(null))
+    private var planError: Exception? = null
+    private var spawnError: Exception? = null
+    private var output = ""
+    private var withMain = true
+    private var exitAtSpawn: Int? = null
+    private var onSignal: (pid: Int, signal: Int) -> Unit = { _, _ -> }
+    private var recordsAtSpawn = emptyList<RuntimeRecord>()
+    private var instances = 0
+    private val commands = mutableListOf<List<String>>()
+    private val spawned = mutableListOf<List<String>>()
+    private val processes = mutableMapOf<Int, FakeProcess>()
+    private val signals: MutableList<Pair<Int, Int>> = Collections.synchronizedList(mutableListOf())
+
+    private val process get() = processes.getValue(tracer.pid)
+
+    private val supervisor by lazy {
+        ContainerSupervisor(
+            store,
+            prCli = DistroCommand { args, onLine ->
+                commands += args
+                planError?.let { throw it }
+                planLines.forEach(onLine)
+                0
+            },
+            spawn = { args ->
+                recordsAtSpawn = store.records(args[1])
+                spawnError?.let { throw it }
+                val k = spawned.size
+                spawned += args
+                val pid = tracer.pid + 10 * k
+                proc.add(pid, ppid = self.pid, start = tracer.start + 10 * k)
+                if (withMain) proc.add(pid + 1, ppid = pid, start = main.start + 10 * k)
+                FakeProcess(pid, output).also { fake ->
+                    processes[pid] = fake
+                    exitAtSpawn?.let(fake::exit)
+                }
+            },
+            proc = proc,
+            signal = { pid, number ->
+                signals += pid to number
+                onSignal(pid, number)
+            },
+            self = self,
+            uid = 10200,
+            bootId = { "boot-a" },
+            clock = { now },
+            newInstance = { "%032x".format(++instances) },
+            mainWaitMs = 2_000,
+            killWaitMs = 100,
+            pollMs = 5,
+        )
+    }
+
+    private fun plan(stopSignal: String?) =
+        "{\"schema\":1,\"plan\":{\"program\":\"/bin/srv\",\"stop_signal\":${stopSignal?.let { "\"$it\"" } ?: "null"}}}"
+
+    private fun error(code: String, message: String) =
+        "{\"schema\":1,\"error\":{\"code\":\"$code\",\"message\":\"$message\"}}"
+
+    private fun instance(n: Int) = "%032x".format(n)
+
+    private fun last(alias: String = "box") = store.records(alias).last()
+
+    private fun eventually(check: () -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (!check()) {
+            assertTrue("condition not met in time", System.nanoTime() < deadline)
+            Thread.sleep(5)
+        }
+    }
+
+    private fun exitOnStopSignal() {
+        onSignal = { pid, number -> if (number == ContainerLaunch.SIGTERM) processes[pid - 1]?.exit(143) }
+    }
+
+    @Test
+    fun theRecordIsWrittenBeforeTheSpawnAndTheRunGoesLive() = runBlocking {
+        val options = StartOptions(args = listOf("-g", "daemon off;"))
+        assertEquals(StartResult.Started(instance(1)), supervisor.start("box", options))
+        val requested = RuntimeRecord(
+            "box", instance(1), 1, Desired.RUN, Observation.STARTING, null, "boot-a", 10200, self, null, null, now, null,
+        )
+        assertEquals(listOf(requested), recordsAtSpawn)
+        assertEquals(listOf(requested.copy(observation = Observation.LIVE, tracer = tracer, main = main)), store.records("box"))
+        assertEquals(listOf(ContainerLaunch.planArgs("box", options)), commands)
+        assertEquals(listOf(ContainerLaunch.launchArgs("box", options)), spawned)
+        assertEquals(listOf("box"), supervisor.running.value)
+    }
+
+    @Test
+    fun aPlanErrorFailsWithoutSpawning() = runBlocking {
+        planLines = listOf("pr-cli: launch: CONTAINER_NOT_FOUND: no box", error("CONTAINER_NOT_FOUND", "no box"))
+        assertEquals(StartResult.Failed(instance(1), "CONTAINER_NOT_FOUND", "no box"), supervisor.start("box"))
+        assertEquals(emptyList<List<String>>(), spawned)
+        assertEquals(Observation.ENDED, last().observation)
+        assertEquals(Outcome.Failed("CONTAINER_NOT_FOUND", "no box"), last().outcome)
+        assertEquals(now, last().endedAt)
+        assertEquals(emptyList<String>(), supervisor.running.value)
+    }
+
+    @Test
+    fun aPlanThatCannotBeAskedForFails() = runBlocking {
+        planError = IOException("pr-cli is missing")
+        assertEquals(StartResult.Failed(instance(1), ContainerLaunch.PLAN_UNREADABLE, "pr-cli is missing"), supervisor.start("box"))
+        assertEquals(emptyList<List<String>>(), spawned)
+        assertEquals(Outcome.Failed(ContainerLaunch.PLAN_UNREADABLE, "pr-cli is missing"), last().outcome)
+    }
+
+    @Test
+    fun anUnsupportedStopSignalFailsWithoutSpawning() = runBlocking {
+        planLines = listOf(plan("SIGRTMIN+3"))
+        assertEquals(StartResult.Failed(instance(1), ContainerLaunch.STOP_SIGNAL_UNSUPPORTED, "SIGRTMIN+3"), supervisor.start("box"))
+        assertEquals(emptyList<List<String>>(), spawned)
+        assertEquals(Observation.ENDED, last().observation)
+    }
+
+    @Test
+    fun aSpawnThatFailsIsRecorded() = runBlocking {
+        spawnError = IOException("denied")
+        assertEquals(StartResult.Failed(instance(1), ContainerLaunch.SPAWN_FAILED, "denied"), supervisor.start("box"))
+        assertEquals(Outcome.Failed(ContainerLaunch.SPAWN_FAILED, "denied"), last().outcome)
+        assertEquals(emptyList<String>(), supervisor.running.value)
+    }
+
+    @Test
+    fun aLaunchErrorBeforeTheMainIsAFailure() = runBlocking {
+        withMain = false
+        output = "pr-cli: launch: NO_COMMAND: none\n${error("NO_COMMAND", "none")}\n"
+        exitAtSpawn = 125
+        assertEquals(StartResult.Failed(instance(1), "NO_COMMAND", "none"), supervisor.start("box"))
+        assertEquals(Observation.ENDED, last().observation)
+        assertEquals(Outcome.Failed("NO_COMMAND", "none"), last().outcome)
+        assertEquals(null, last().main)
+        assertEquals(emptyList<String>(), supervisor.running.value)
+    }
+
+    @Test
+    fun aRunningAliasIsNotStartedTwice() = runBlocking {
+        supervisor.start("box")
+        assertEquals(StartResult.AlreadyRunning(instance(1)), supervisor.start("box"))
+        assertEquals(1, spawned.size)
+    }
+
+    @Test
+    fun aRunLeftByAnotherAppProcessBlocksTheStart() = runBlocking {
+        val left = RuntimeRecord(
+            "box", instance(77), 1, Desired.RUN, Observation.LIVE, null, "boot-a", 10200,
+            ProcessIdentity(4200, 30000), ProcessIdentity(4210, 30010), ProcessIdentity(4211, 30020), now - 5, null,
+        )
+        store.write(left)
+        assertEquals(StartResult.AlreadyRunning(instance(77)), supervisor.start("box"))
+        assertEquals(emptyList<List<String>>(), commands)
+    }
+
+    @Test
+    fun anExitIsRecordedWithItsStatus() = runBlocking {
+        supervisor.start("box")
+        process.exit(3)
+        eventually { supervisor.running.value.isEmpty() }
+        assertEquals(Observation.ENDED, last().observation)
+        assertEquals(Outcome.Exited(3, null), last().outcome)
+        assertEquals(now, last().endedAt)
+        assertEquals(Desired.RUN, last().desired)
+    }
+
+    @Test
+    fun aStopSendsTheStopSignalToTheMain() = runBlocking {
+        exitOnStopSignal()
+        supervisor.start("box")
+        assertEquals(StopResult.Ended(Outcome.Stopped), supervisor.stop("box"))
+        assertEquals(listOf(main.pid to ContainerLaunch.SIGTERM), signals.toList())
+        assertEquals(Desired.STOP, last().desired)
+        assertEquals(Observation.ENDED, last().observation)
+        assertEquals(Outcome.Stopped, last().outcome)
+        assertEquals(emptyList<String>(), supervisor.running.value)
+    }
+
+    @Test
+    fun theImagesStopSignalIsSent() = runBlocking {
+        planLines = listOf(plan("SIGQUIT"))
+        onSignal = { _, number -> if (number == 3) process.exit(131) }
+        supervisor.start("box")
+        assertEquals(StopResult.Ended(Outcome.Stopped), supervisor.stop("box"))
+        assertEquals(listOf(main.pid to 3), signals.toList())
+    }
+
+    @Test
+    fun afterTheGraceTheMainIsKilled() = runBlocking {
+        onSignal = { pid, number -> if (pid == main.pid && number == ContainerLaunch.SIGKILL) process.exit(137) }
+        supervisor.start("box", StartOptions(graceMs = 50))
+        assertEquals(StopResult.Ended(Outcome.Killed), supervisor.stop("box"))
+        assertEquals(listOf(main.pid to ContainerLaunch.SIGTERM, main.pid to ContainerLaunch.SIGKILL), signals.toList())
+        assertEquals(Outcome.Killed, last().outcome)
+    }
+
+    @Test
+    fun aGraceGivenToStopReplacesTheStartOne() = runBlocking {
+        onSignal = { pid, number -> if (pid == main.pid && number == ContainerLaunch.SIGKILL) process.exit(137) }
+        supervisor.start("box")
+        val began = System.nanoTime()
+        assertEquals(StopResult.Ended(Outcome.Killed), supervisor.stop("box", graceMs = 50))
+        assertTrue(System.nanoTime() - began < TimeUnit.SECONDS.toNanos(5))
+    }
+
+    @Test
+    fun aMainThatOutlivesTheKillIsLeftToTheTracerBackstop() = runBlocking {
+        onSignal = { pid, number -> if (pid == tracer.pid && number == 3) process.exit(131) }
+        supervisor.start("box", StartOptions(graceMs = 50))
+        assertEquals(StopResult.Ended(Outcome.Killed), supervisor.stop("box"))
+        assertEquals(
+            listOf(main.pid to ContainerLaunch.SIGTERM, main.pid to ContainerLaunch.SIGKILL, tracer.pid to 3),
+            signals.take(3),
+        )
+    }
+
+    @Test
+    fun aTracerThatNeverExitsLeavesTheRunUnknownUntilItDoes() = runBlocking {
+        supervisor.start("box", StartOptions(graceMs = 50))
+        assertEquals(StopResult.Ended(Outcome.Unknown), supervisor.stop("box"))
+        assertEquals(Observation.DRAINING, last().observation)
+        assertEquals(Outcome.Unknown, last().outcome)
+        assertEquals(Desired.STOP, last().desired)
+        assertEquals(listOf("box"), supervisor.running.value)
+        assertEquals(StartResult.AlreadyRunning(instance(1)), supervisor.start("box"))
+        process.exit(137)
+        eventually { supervisor.running.value.isEmpty() }
+        assertEquals(Observation.ENDED, last().observation)
+        assertEquals(Outcome.Killed, last().outcome)
+    }
+
+    @Test
+    fun aMainWithAnotherStartTimeIsNotSignalled() = runBlocking {
+        onSignal = { pid, number -> if (pid == tracer.pid && number == 3) process.exit(131) }
+        supervisor.start("box", StartOptions(graceMs = 50))
+        proc.add(main.pid, ppid = tracer.pid, start = main.start + 1)
+        assertEquals(StopResult.Ended(Outcome.Killed), supervisor.stop("box"))
+        assertEquals(tracer.pid to 3, signals.first())
+    }
+
+    @Test
+    fun aMainWithAnotherParentIsNotSignalled() = runBlocking {
+        onSignal = { pid, number -> if (pid == tracer.pid && number == 3) process.exit(131) }
+        supervisor.start("box", StartOptions(graceMs = 50))
+        proc.add(main.pid, ppid = 1, start = main.start)
+        assertEquals(StopResult.Ended(Outcome.Killed), supervisor.stop("box"))
+        assertEquals(tracer.pid to 3, signals.first())
+    }
+
+    @Test
+    fun stoppingAnAliasThatIsNotRunningChangesNothing() = runBlocking {
+        assertEquals(StopResult.NotRunning, supervisor.stop("box"))
+        assertEquals(emptyList<RuntimeRecord>(), store.records("box"))
+        assertEquals(emptyList<Pair<Int, Int>>(), signals.toList())
+    }
+
+    @Test
+    fun stopAllStopsEveryContainer() = runBlocking {
+        exitOnStopSignal()
+        supervisor.start("a")
+        supervisor.start("b")
+        assertEquals(listOf("a", "b"), supervisor.running.value)
+        assertEquals(List(2) { StopResult.Ended(Outcome.Stopped) }, supervisor.stopAll())
+        assertEquals(setOf(main.pid to 15, main.pid + 10 to 15), signals.toSet())
+        assertEquals(emptyList<String>(), supervisor.running.value)
+    }
+
+    @Test
+    fun theStatusShowsTheRecordAndTheLog() = runBlocking {
+        output = "hello\n"
+        supervisor.start("box")
+        eventually { supervisor.status("box").log == "hello\n" }
+        assertEquals(Observation.LIVE, supervisor.status("box").record?.observation)
+        process.exit(0)
+        eventually { supervisor.running.value.isEmpty() }
+        assertEquals(ContainerStatus(last(), "hello\n"), supervisor.status("box"))
+        assertEquals("hello\n", store.logFile("box", instance(1)).readText())
+        assertEquals(ContainerStatus(null, ""), supervisor.status("none"))
+    }
+
+    @Test
+    fun onlyTheNewestEndedRunsAreKept() = runBlocking {
+        repeat(4) {
+            supervisor.start("box")
+            processes.getValue(tracer.pid + 10 * it).exit(0)
+            eventually { supervisor.running.value.isEmpty() }
+        }
+        assertEquals(listOf(2L, 3L, 4L), store.records("box").map { it.generation })
+    }
+
+    @Test
+    fun aNamePrCliWouldRefuseIsRefused() = runBlocking {
+        assertEquals(StartResult.Failed(null, ContainerSupervisor.INVALID_NAME, "../x"), supervisor.start("../x"))
+        assertEquals(StopResult.NotRunning, supervisor.stop("../x"))
+        assertEquals(ContainerStatus(null, ""), supervisor.status("../x"))
+        assertEquals(emptyList<List<String>>(), commands)
+    }
+}
