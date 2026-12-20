@@ -135,7 +135,7 @@ validates. A caller can drop it by passing a `binds` set without it.
 
 ### 5.3 Standard streams
 
-A managed container runs **without a terminal** by default (decision to confirm, §14): stdin is
+A managed container runs **without a terminal** by default (§14, confirmed): stdin is
 `/dev/null`, stdout and stderr go to one pipe that feeds the log (§8). This is what an image's
 default program expects when it runs as a service, and it avoids a terminal's CRLF output,
 colours and job-control signals. A later `tty` option can start it through `PtyNative` as
@@ -283,7 +283,7 @@ shared by Rust and Kotlin, admission and filesystem-use locks, `remove`/`reset` 
 running container, `exec` with drain on stop, the spawn hand-off crash windows, and pidfd
 signalling. Designed after M3a's device results.
 
-## 14. Decisions to confirm
+## 14. Smaller decisions (confirmed 2026-12-20, as recommended)
 
 1. **No terminal by default** for a managed start (§5.3); a `tty` option later.
 2. **Runtime records and logs in `noBackupFilesDir/pr-runtime/`** (§7), bounded at 2 MiB of log
