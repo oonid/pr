@@ -10,9 +10,13 @@ d=${0%/*}
 printf '%s\n' "$@" > "$d/args"
 env > "$d/env"
 for a; do
-  case $a in --guest-env-fd=*) fd=${a#--guest-env-fd=} ;; esac
+  case $a in
+    --guest-env-fd=*) fd=${a#--guest-env-fd=} ;;
+    --lease-fd=*) lease=${a#--lease-fd=} ;;
+  esac
 done
 cat "/proc/self/fd/$fd" > "$d/guest"
+[ -n "$lease" ] && readlink "/proc/self/fd/$lease" > "$d/lease"
 exit 7
 "#;
 
@@ -162,8 +166,14 @@ fn launch_starts_proot_with_the_plan_and_only_the_guest_environment_on_a_descrip
     );
     let args = String::from_utf8(fixture.read("args").expect("proot ran")).expect("args");
     let args: Vec<&str> = args.lines().collect();
-    assert!(args[0].starts_with("--guest-env-fd="), "{:?}", args);
-    assert_eq!(args[1..].to_vec(), strings(&planned["proot_args"]));
+    assert!(args[0].starts_with("--lease-fd="), "{:?}", args);
+    assert!(args[1].starts_with("--guest-env-fd="), "{:?}", args);
+    assert_eq!(args[2..].to_vec(), strings(&planned["proot_args"]));
+    let lease = String::from_utf8(fixture.read("lease").expect("lease passed")).expect("lease");
+    assert_eq!(
+        lease.trim_end(),
+        rootfs.parent().expect("container").to_str().expect("path")
+    );
 
     let guest = fixture.read("guest").expect("guest environment");
     let expected: Vec<u8> = strings(&planned["env"])
