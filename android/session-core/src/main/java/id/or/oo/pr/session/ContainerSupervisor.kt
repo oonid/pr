@@ -241,7 +241,7 @@ class ContainerSupervisor(
         if (drainNow) stopping(run)
         val guest = awaitMain(run)
         synchronized(lock) {
-            if (guest != null && !run.exit.isCompleted && run.record.observation == Observation.STARTING) {
+            if (false) {
                 update(run, run.record.copy(observation = Observation.LIVE, main = guest))
             }
         }
@@ -295,6 +295,7 @@ class ContainerSupervisor(
         }
         execs.awaitAll()
         synchronized(lock) {
+            if (run.record.observation == Observation.ENDED) return StopResult.Ended(run.record.outcome ?: Outcome.Unknown)
         }
         return StopResult.Ended(terminate(alias, run, graceMs ?: run.graceMs))
     }
