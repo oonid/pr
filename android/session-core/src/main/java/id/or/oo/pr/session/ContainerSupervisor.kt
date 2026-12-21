@@ -186,6 +186,7 @@ class ContainerSupervisor(
                 finish(alias, run, Outcome.Killed)
             } else if (!run.stopping) {
                 finish(alias, run, ContainerLaunch.exitOutcome(status, lastLine))
+                run.execs.toList().forEach(::stopping)
             }
         }
         val main = awaitMain(run)
@@ -350,7 +351,7 @@ class ContainerSupervisor(
         update(run, run.record.copy(observation = Observation.ENDED, outcome = outcome, endedAt = clock()))
         run.result.complete(outcome)
         val main = run.parent?.also { it.execs.remove(run) } ?: run
-        if (main.record.observation == Observation.ENDED && main.execs.isEmpty() && runs[alias] === main) {
+        if (main.record.observation == Observation.ENDED && runs[alias] === main) {
             runs.remove(alias)
             _running.value = runs.keys.sorted()
         }
