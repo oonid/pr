@@ -91,7 +91,7 @@ class DistroOperations(
                     return@start
                 }
             }
-            if (alias in sessions.running.value) {
+            if (alias in sessions.running.value && (sessions.isOpen(alias))) {
                 append("Stopping the $displayName session…")
                 sessions.end(alias)
                 val stopped = withTimeoutOrNull(endTimeoutMs) { sessions.running.first { alias !in it } }
