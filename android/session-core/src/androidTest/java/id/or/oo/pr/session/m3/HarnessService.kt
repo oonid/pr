@@ -11,9 +11,11 @@ import android.net.ConnectivityManager
 import android.os.Build
 import android.os.IBinder
 import android.os.Process
+import android.system.Os
 import id.or.oo.pr.engine.NetworkDns
 import id.or.oo.pr.engine.ProotHost
 import id.or.oo.pr.session.AndroidContainers
+import id.or.oo.pr.session.ContainerProcess
 import id.or.oo.pr.session.ContainerSupervisor
 import id.or.oo.pr.session.Desired
 import id.or.oo.pr.session.Observation
@@ -22,11 +24,19 @@ import id.or.oo.pr.session.PrCliCommand
 import id.or.oo.pr.session.ProcessIdentity
 import id.or.oo.pr.session.RuntimeRecord
 import id.or.oo.pr.session.RuntimeRecordJson
+import id.or.oo.pr.session.Role
 import id.or.oo.pr.session.RuntimeStore
 import id.or.oo.pr.session.StartOptions
+import id.or.oo.pr.session.StartResult
 import id.or.oo.pr.session.SystemProcFs
+import id.or.oo.pr.session.prCliSpawner
 import id.or.oo.pr.session.realUid
 import id.or.oo.pr.session.startTime
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import java.io.File
@@ -35,6 +45,7 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.UUID
 import java.util.concurrent.Executors
+import kotlin.concurrent.thread
 
 class HarnessHost(context: Context) : ProotHost {
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
@@ -62,6 +73,8 @@ class HarnessService : Service() {
     private lateinit var store: RuntimeStore
     private lateinit var supervisor: ContainerSupervisor
     private val worker = Executors.newSingleThreadExecutor()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile private var login: ContainerProcess? = null
     private val myPid = Process.myPid()
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -86,8 +99,9 @@ class HarnessService : Service() {
         val action = intent?.action?.removePrefix("$ACTION_PREFIX.")
         val scenario = intent?.getStringExtra("scenario")
         val grace = intent?.getLongExtra("grace", -1L)?.takeIf { it >= 0 }
-        journal.write("action", mapOf("action" to action, "scenario" to scenario, "grace" to grace, "pid" to myPid))
-        worker.execute { guarded(action) { act(action, scenario, grace) } }
+        val exec = intent?.getStringExtra("exec")
+        journal.write("action", mapOf("action" to action, "scenario" to scenario, "grace" to grace, "exec" to exec, "pid" to myPid))
+        worker.execute { guarded(action) { act(action, scenario, grace, exec) } }
         return START_NOT_STICKY
     }
 
@@ -104,7 +118,7 @@ class HarnessService : Service() {
         runCatching(block).onFailure { journal.write("action_failed", mapOf("action" to action, "error" to it.toString())) }
     }
 
-    private fun act(action: String?, name: String?, grace: Long?) {
+    private fun act(action: String?, name: String?, grace: Long?, exec: String?) {
         when (action) {
             "INSTALL" -> install()
             "START" -> start(scenario(name))
@@ -113,6 +127,12 @@ class HarnessService : Service() {
             "KILL_TRACER" -> killTracer(scenario(name))
             "SEED" -> seed(scenario(name))
             "RECONCILE" -> reconcile("requested")
+            "EXEC" -> exec(scenario(name), exec)
+            "REMOVE" -> remove(scenario(name).alias)
+            "KILL_REMOVE" -> killThenRemove(scenario(name))
+            "LOGIN" -> login()
+            "LOGIN_END" -> loginEnd()
+            "INSTALL_RACE" -> installRace()
             else -> journal.write("unknown_action", mapOf("action" to action))
         }
     }
@@ -183,6 +203,149 @@ class HarnessService : Service() {
         reconcile("seeded")
         status(s)
     }
+
+    private fun exec(s: Scenario, name: String?) {
+        val argv = EXECS[name] ?: error("unknown exec: $name")
+        val before = store.records(s.alias).map { it.instance }.toSet()
+        val began = System.nanoTime()
+        val job = scope.launch {
+            val result = runCatching { supervisor.exec(s.alias, argv) }.getOrElse { it.toString() }
+            journal.write("exec", mapOf("scenario" to s.name, "exec" to name, "result" to result.toString(), "ms" to elapsed(began)))
+            status(s)
+        }
+        fun record() = store.records(s.alias).lastOrNull { it.role == Role.EXEC && it.instance !in before }
+        val seen = waitFor(10_000) { job.isCompleted || record()?.let { it.observation != Observation.STARTING } == true }
+        val record = record()
+        journal.write(
+            "exec_started",
+            mapOf(
+                "scenario" to s.name,
+                "exec" to name,
+                "seen_ms" to seen,
+                "record" to record?.let { JSONObject(RuntimeRecordJson.encode(it)) },
+                "exec_fds" to record?.tracer?.let { containerFds(it.pid) },
+                "processes" to processes(),
+            ),
+        )
+    }
+
+    private fun remove(alias: String): Int {
+        val lines = ArrayList<String>()
+        val began = System.nanoTime()
+        val code = runBlocking { PrCliCommand(host).run(listOf("remove", alias)) { lines += it } }
+        journal.write(
+            "remove",
+            mapOf(
+                "alias" to alias,
+                "code" to code,
+                "ms" to elapsed(began),
+                "tail" to lines.takeLast(10),
+                "installed" to host.rootfs(alias).isDirectory,
+                "nginx" to if (alias == NGINX) http() else null,
+            ),
+        )
+        return code
+    }
+
+    private fun killThenRemove(s: Scenario) {
+        val tracer = supervisor.status(s.alias).record?.tracer ?: error("${s.alias} has no tracer")
+        Process.sendSignal(tracer.pid, 9)
+        val killed = System.nanoTime()
+        val attempts = ArrayList<Map<String, Any?>>()
+        var code: Int
+        do {
+            val lines = ArrayList<String>()
+            code = runBlocking { PrCliCommand(host).run(listOf("remove", s.alias)) { lines += it } }
+            attempts += mapOf("ms" to elapsed(killed), "code" to code, "tail" to lines.takeLast(3))
+            if (code != 0) Thread.sleep(200)
+        } while (code != 0 && elapsed(killed) < 5_000)
+        journal.write(
+            "kill_remove",
+            mapOf(
+                "scenario" to s.name,
+                "tracer" to tracer.pid,
+                "attempts" to attempts,
+                "removed_ms" to if (code == 0) attempts.last()["ms"] else null,
+                "installed" to host.rootfs(s.alias).isDirectory,
+            ),
+        )
+        waitFor(5_000) { supervisor.status(s.alias).record?.observation == Observation.ENDED }
+        status(s)
+    }
+
+    private fun login() {
+        check(login == null) { "a login is already held" }
+        val process = prCliSpawner(host)(listOf("login", BUSYBOX, "--", "sleep", "600"))
+        login = process
+        thread(isDaemon = true, name = "m3b-login") {
+            runCatching {
+                process.output.use { input ->
+                    val buffer = ByteArray(4096)
+                    while (input.read(buffer) >= 0) {
+                        continue
+                    }
+                }
+            }
+        }
+        val held = waitFor(10_000) { processes().any { it["ppid"] == process.pid.toString() } }
+        val guests = processes().filter { it["ppid"] == process.pid.toString() }.map { it["pid"] as Int }
+        journal.write(
+            "login",
+            mapOf(
+                "pid" to process.pid,
+                "held_ms" to held,
+                "tracer_fds" to containerFds(process.pid),
+                "guest_fds" to guests.associate { it.toString() to containerFds(it) },
+                "processes" to processes(),
+            ),
+        )
+    }
+
+    private fun loginEnd() {
+        val process = login ?: error("no login is held")
+        Process.sendSignal(process.pid, 9)
+        val code = runCatching { process.waitFor() }.getOrNull()
+        login = null
+        Thread.sleep(500)
+        journal.write("login_ended", mapOf("pid" to process.pid, "code" to code, "processes" to processes()))
+    }
+
+    private fun installRace() {
+        val containers = File(host.prefixDir, "var/lib/pr/containers")
+        val lines = ArrayList<String>()
+        val install = scope.async {
+            PrCliCommand(host).run(listOf("install", FIXTURES.getValue(NGINX), "--override-alias", RACE)) { synchronized(lines) { lines += it } }
+        }
+        val seen = waitFor(120_000) { File(containers, ".$RACE.pr-cli-installing").exists() || File(containers, RACE).exists() }
+        val options = StartOptions(args = listOf("nginx", "-v"))
+        val starts = ArrayList<String>()
+        while (!install.isCompleted && starts.size < MAX_RACE_STARTS) {
+            starts += runBlocking { supervisor.start(RACE, options) }.toString()
+            Thread.sleep(200)
+        }
+        val code = runBlocking { install.await() }
+        val after = runBlocking { supervisor.start(RACE, options) }
+        waitFor(10_000) { supervisor.status(RACE).record?.observation == Observation.ENDED }
+        val record = supervisor.status(RACE).record
+        journal.write(
+            "install_race",
+            mapOf(
+                "seen_ms" to seen,
+                "starts" to starts,
+                "started_during_install" to starts.count { it.startsWith("Started") },
+                "install_code" to code,
+                "install_tail" to synchronized(lines) { lines.takeLast(5) },
+                "after" to after.toString(),
+                "after_started" to (after is StartResult.Started),
+                "after_record" to record?.let { JSONObject(RuntimeRecordJson.encode(it)) },
+            ),
+        )
+        remove(RACE)
+    }
+
+    private fun containerFds(pid: Int): List<String> = File("/proc/$pid/fd").listFiles().orEmpty().mapNotNull { fd ->
+        runCatching { "${fd.name} -> ${Os.readlink(fd.path)}" }.getOrNull()
+    }.filter { "/var/lib/pr/containers/" in it }
 
     private fun reconcile(label: String) {
         val results = AndroidContainers.reconciler(this, store).reconcile()
@@ -275,6 +438,13 @@ class HarnessService : Service() {
         private const val BUSYBOX = "a1-busybox"
         private const val NGINX = "a1-nginx"
         private const val SEED_ALIAS = "m3-seed"
+        private const val RACE = "m3b-race"
+        private const val MAX_RACE_STARTS = 100
+
+        private val EXECS = mapOf(
+            "test" to listOf("nginx", "-t", "-c", "/etc/nginx/m3.conf"),
+            "sleep" to listOf("sleep", "3600"),
+        )
 
         private val FIXTURES = linkedMapOf(
             BUSYBOX to "docker.io/library/busybox@sha256:a4b7bbbb14a7e50bec3f6cbc4e2560c9b6792a7ae7062637bdfc25793817d4ff",
@@ -312,6 +482,7 @@ class HarnessService : Service() {
                 "stubborn", BUSYBOX,
                 StartOptions(args = listOf("sh", "-c", "trap '' TERM; echo m3-stubborn-ready; sleep 3600"), graceMs = 2_000),
             ),
+            Scenario("brief", BUSYBOX, StartOptions(args = listOf("sh", "-c", "echo m3b-brief; sleep 8; exit 3"))),
             Scenario("missing", "m3-absent", StartOptions()),
         ).associateBy { it.name }
     }
