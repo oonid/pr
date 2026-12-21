@@ -134,7 +134,7 @@ class ContainerSupervisor(
     fun status(alias: String): ContainerStatus {
         if (!RuntimeStore.validAlias(alias)) return ContainerStatus(null, "")
         synchronized(lock) { runs[alias]?.let { return ContainerStatus(it.record, it.log.tail()) } }
-        val record = store.records(alias).lastOrNull() ?: return ContainerStatus(null, "")
+        val record = store.records(alias).lastOrNull { it.role == Role.MAIN } ?: return ContainerStatus(null, "")
         return ContainerStatus(record, tailOf(store.logFile(alias, record.instance)))
     }
 
@@ -295,7 +295,6 @@ class ContainerSupervisor(
         }
         execs.awaitAll()
         synchronized(lock) {
-            if (run.record.observation == Observation.ENDED) return StopResult.Ended(run.record.outcome ?: Outcome.Unknown)
         }
         return StopResult.Ended(terminate(alias, run, graceMs ?: run.graceMs))
     }
