@@ -60,7 +60,7 @@ object RuntimeRecordJson {
         .put("main", record.main?.let(::identityJson) ?: JSONObject.NULL)
         .put("requested_at", record.requestedAt)
         .put("ended_at", record.endedAt ?: JSONObject.NULL)
-        .put("role", record.role.name.lowercase())
+        .put("role", "main")
         .apply { record.mainInstance?.let { put("main_instance", it) } }
         .toString()
 

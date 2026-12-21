@@ -49,7 +49,7 @@ class RuntimeStore(private val root: File) {
             .groupBy { it.role }
             .values
             .flatMap { ended ->
-                ended.sortedWith(compareByDescending<RuntimeRecord> { it.generation }).drop(keepEnded)
+                ended.sortedWith(compareByDescending<RuntimeRecord> { it.generation }.thenByDescending { it.requestedAt }).drop(keepEnded)
             }
             .forEach { record ->
                 dir.listFiles().orEmpty()
