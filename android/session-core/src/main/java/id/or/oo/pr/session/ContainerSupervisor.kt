@@ -78,7 +78,6 @@ class ContainerSupervisor(
         val result = CompletableDeferred<Outcome>()
         var stopping = false
         var unresolved = false
-        var draining = false
         val execs = LinkedHashSet<Run>()
         var stop: Deferred<Outcome>? = null
     }
@@ -187,7 +186,6 @@ class ContainerSupervisor(
                 finish(alias, run, Outcome.Killed)
             } else if (!run.stopping) {
                 finish(alias, run, ContainerLaunch.exitOutcome(status, lastLine))
-                run.draining = true
                 run.execs.toList().forEach(::stopping)
             }
         }
@@ -204,7 +202,7 @@ class ContainerSupervisor(
 
     private suspend fun admit(alias: String, argv: List<String>, options: ExecOptions, onSpawned: (Run) -> Unit): Admission {
         val main = synchronized(lock) {
-            runs[alias]?.takeIf { !it.draining && it.record.observation == Observation.LIVE }
+            runs[alias]?.takeIf { it.record.observation == Observation.LIVE }
         } ?: return Admission.Refused(ExecResult.NotRunning)
         val record = RuntimeRecord(
             alias, newInstance(), main.record.generation, Desired.RUN, Observation.STARTING, null,
@@ -230,7 +228,7 @@ class ContainerSupervisor(
         val drainNow = synchronized(lock) {
             main.execs += run
             update(run, run.record)
-            main.draining
+            main.record.observation != Observation.LIVE
         }
         onSpawned(run)
         watch(run) { status, lastLine ->
@@ -289,7 +287,6 @@ class ContainerSupervisor(
     private suspend fun stopLocked(alias: String, graceMs: Long?): StopResult {
         val (run, execs) = synchronized(lock) {
             val current = runs[alias] ?: return StopResult.NotRunning
-            current.draining = true
             if (current.record.observation != Observation.ENDED) {
                 current.stopping = true
                 update(current, current.record.copy(desired = Desired.STOP, observation = Observation.DRAINING))

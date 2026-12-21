@@ -444,6 +444,7 @@ class ContainerSupervisorTest {
         assertEquals(listOf("box"), supervisor.running.value)
         assertEquals(StartResult.AlreadyRunning(instance(1)), supervisor.start("box"))
         assertEquals(ExecResult.NotRunning, supervisor.exec("box", listOf("true")))
+        eventually { result.isCompleted }
         assertEquals(ExecResult.Ended(instance(2), Outcome.Unknown, ""), result.await())
         execProcess.exit(137)
         eventually { supervisor.running.value.isEmpty() }
