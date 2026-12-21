@@ -102,7 +102,7 @@ class ContainerSupervisor(
 
     override suspend fun stop(alias: String, graceMs: Long?): StopResult {
         if (!RuntimeStore.validAlias(alias)) return StopResult.NotRunning
-        return withContext(Dispatchers.IO) { aliasLock(alias).withLock { stopLocked(alias, graceMs) } }
+        return scope.async { aliasLock(alias).withLock { stopLocked(alias, graceMs) } }.await()
     }
 
     suspend fun exec(alias: String, argv: List<String>, options: ExecOptions = ExecOptions()): ExecResult {
@@ -134,7 +134,7 @@ class ContainerSupervisor(
     fun status(alias: String): ContainerStatus {
         if (!RuntimeStore.validAlias(alias)) return ContainerStatus(null, "")
         synchronized(lock) { runs[alias]?.let { return ContainerStatus(it.record, it.log.tail()) } }
-        val record = store.records(alias).lastOrNull { it.role == Role.MAIN } ?: return ContainerStatus(null, "")
+        val record = store.records(alias).lastOrNull() ?: return ContainerStatus(null, "")
         return ContainerStatus(record, tailOf(store.logFile(alias, record.instance)))
     }
 
