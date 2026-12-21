@@ -81,7 +81,17 @@ class DistroOperations(
 
     fun remove(alias: String, displayName: String): Boolean =
         start(Operation(Kind.Remove, alias, displayName, emptyList(), true)) {
-            if (alias in sessions.running.value) {
+            val managedRan = alias in managed.running.value
+            if (managedRan) {
+                append("Stopping the $displayName container…")
+                managed.stop(alias)
+                if (alias in managed.running.value) {
+                    _operation.update { it?.copy(failed = true) }
+                    append("Couldn't stop the $displayName container; removal cancelled.")
+                    return@start
+                }
+            }
+            if (alias in sessions.running.value && (!managedRan || sessions.isOpen(alias))) {
                 append("Stopping the $displayName session…")
                 sessions.end(alias)
                 val stopped = withTimeoutOrNull(endTimeoutMs) { sessions.running.first { alias !in it } }
