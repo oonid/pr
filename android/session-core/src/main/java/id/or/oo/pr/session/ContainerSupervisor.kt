@@ -186,7 +186,6 @@ class ContainerSupervisor(
                 finish(alias, run, Outcome.Killed)
             } else if (!run.stopping) {
                 finish(alias, run, ContainerLaunch.exitOutcome(status, lastLine))
-                run.execs.toList().forEach(::stopping)
             }
         }
         val main = awaitMain(run)
@@ -293,6 +292,7 @@ class ContainerSupervisor(
             }
             current to current.execs.map(::stopping)
         }
+        execs.awaitAll()
         synchronized(lock) {
             if (run.record.observation == Observation.ENDED) return StopResult.Ended(run.record.outcome ?: Outcome.Unknown)
         }
