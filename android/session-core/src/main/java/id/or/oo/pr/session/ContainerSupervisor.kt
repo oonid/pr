@@ -295,6 +295,7 @@ class ContainerSupervisor(
         }
         execs.awaitAll()
         synchronized(lock) {
+            if (run.record.observation == Observation.ENDED) return StopResult.Ended(run.record.outcome ?: Outcome.Unknown)
         }
         return StopResult.Ended(terminate(alias, run, graceMs ?: run.graceMs))
     }
