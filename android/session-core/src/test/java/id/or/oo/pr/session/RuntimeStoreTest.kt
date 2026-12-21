@@ -115,4 +115,23 @@ class RuntimeStoreTest {
         assertTrue(File(root, "a1-nginx/%032x.log".format(3)).exists())
         assertTrue(File(root, "a1-nginx/%032x.log".format(6)).exists())
     }
+
+    @Test
+    fun pruningKeepsTheNewestEndedRunsOfEachRole() {
+        (1L..4L).forEach { store.write(record(generation = it, ended = true)) }
+        (1..4).forEach { n ->
+            store.write(
+                record(generation = 4, ended = true).copy(
+                    instance = "e%031x".format(n),
+                    requestedAt = 100L + n,
+                    role = Role.EXEC,
+                    mainInstance = "%032x".format(4),
+                ),
+            )
+        }
+        store.prune("a1-nginx")
+        val kept = store.records("a1-nginx")
+        assertEquals(listOf(2L, 3L, 4L), kept.filter { it.role == Role.MAIN }.map { it.generation })
+        assertEquals(listOf(102L, 103L, 104L), kept.filter { it.role == Role.EXEC }.map { it.requestedAt }.sorted())
+    }
 }

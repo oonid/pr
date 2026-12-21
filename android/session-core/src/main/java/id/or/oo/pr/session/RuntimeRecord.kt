@@ -8,6 +8,8 @@ enum class Desired { RUN, STOP }
 
 enum class Observation { STARTING, LIVE, DRAINING, ENDED }
 
+enum class Role { MAIN, EXEC }
+
 sealed interface ExitContext {
     data object Reboot : ExitContext
     data class AppExit(val pid: Int, val reason: Int, val status: Int, val description: String?, val timestamp: Long) : ExitContext
@@ -36,6 +38,8 @@ data class RuntimeRecord(
     val main: ProcessIdentity?,
     val requestedAt: Long,
     val endedAt: Long?,
+    val role: Role = Role.MAIN,
+    val mainInstance: String? = null,
 )
 
 object RuntimeRecordJson {

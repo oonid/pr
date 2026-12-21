@@ -13,6 +13,12 @@ data class StartOptions(
     }
 }
 
+data class ExecOptions(
+    val env: Map<String, String> = emptyMap(),
+    val cwd: String? = null,
+    val graceMs: Long = StartOptions.DEFAULT_GRACE_MS,
+)
+
 sealed interface LaunchPlan {
     data class Ready(val program: String, val stopSignal: String?) : LaunchPlan
     data class Error(val code: String, val message: String) : LaunchPlan
@@ -25,6 +31,8 @@ internal object ContainerLaunch {
 
     fun launchArgs(alias: String, options: StartOptions): List<String> =
         listOf("launch", alias, "--json") + common(options)
+
+    fun execArgs(alias: String, argv: List<String>, options: ExecOptions): List<String> = emptyList()
 
     private fun common(options: StartOptions): List<String> =
         options.binds.sorted().flatMap { listOf("--bind", it) } +
