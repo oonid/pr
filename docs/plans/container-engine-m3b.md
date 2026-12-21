@@ -8,7 +8,7 @@ PR back.
 |------|--------|--------|
 | 1. Run leases: proot `--lease-fd`, pr-cli leases for `login`, `launch`, `test` and `copy`, `CONTAINER_BUSY`, the in-use message, two `exit` suite cases (§4–§6) | `m3b/lease` | Done 2026-12-21: PR #99, request 028 |
 | 2. Supervisor `exec`, record fields, drain, crash-window tests, the app's Remove (§7–§10) | `m3b/exec` | In progress: PR #100 |
-| 3. Harness additions and device request (§12) | `m3b/harness` | Not started |
+| 3. Harness additions and device request (§12) | `m3b/harness` | In progress |
 
 ## Step 1: run leases
 
@@ -109,3 +109,25 @@ then 3 of 77 app tests, fail); `42deaf7` and `8c50989` implement them; `ca4bafe`
 flag that repeated the record's observation. From the mutation check: `75db833` adds three
 tests (red: records of one generation came back in directory order), `2a3f03b` orders them by
 request time within a generation, and `4354d75` drops a redundant condition in Remove.
+
+## Step 3: harness and device checks
+
+The M3a harness (`session-core` test APK, its own `a1-busybox` and `a1-nginx`) gains actions,
+and `scripts/explore/m3b.sh` runs §12 of the design with them:
+
+| §12 check | Script check | Harness |
+|-----------|--------------|---------|
+| nginx running, remove refused, nginx still answers | `remove-held` | `START nginx`, `REMOVE nginx` (exit, tail, nginx's answer) |
+| stop nginx, remove, install again | `remove-stopped` | `STOP`, `REMOVE`, `INSTALL` |
+| SIGKILL the tracer, removed within 2 s | `kill-remove` | `KILL_REMOVE`: SIGKILL, then `remove` every 200 ms until exit 0, timed from the kill |
+| a held login refuses remove; removed after it ends | `login` | `LOGIN` (`pr-cli login a1-busybox -- sleep 600`, descriptors of proot and its guest), `REMOVE short`, `LOGIN_END`, `REMOVE short` |
+| `exec nginx -t` | `exec-test` | `EXEC nginx test`: `nginx -t -c /etc/nginx/m3.conf` |
+| exec on a stopped container | `exec-stopped` | `EXEC` after `STOP` |
+| exec `sleep 3600`, then stop: exec first, then nginx | `exec-stop` | `EXEC nginx sleep`, `STOP nginx` |
+| exec `sleep 3600`, the main ends: exec drained, admission reopens | `exec-drain` | scenario `brief` (busybox `sh -c "echo m3b-brief; sleep 8; exit 3"`), `EXEC brief sleep`, then `START brief` again |
+| exec running, kill the app, reopen: both interrupted | `exec-kill-app` | `EXEC nginx sleep`, kill the app, reopen |
+| start while the alias installs: never a half-installed start | `install-race` | `INSTALL_RACE`: install `m3b-race` from nginx's cached blobs, `START` every 200 ms while it runs, once more after, then remove |
+
+The drain check uses a main that ends by itself instead of killing nginx's master: the
+supervisor sees a main end when its tracer exits, and nginx's workers, also tracees, can keep
+the tracer alive after the master dies.
