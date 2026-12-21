@@ -205,8 +205,8 @@ class ContainerSupervisor(
             runs[alias]?.takeIf { it.record.observation == Observation.LIVE }
         } ?: return Admission.Refused(ExecResult.NotRunning)
         val record = RuntimeRecord(
-            alias, newInstance(), store.nextGeneration(alias), Desired.RUN, Observation.STARTING, null,
-            bootId(), uid, self, null, null, clock(), null, Role.EXEC, main.record.instance,
+            alias, newInstance(), main.record.generation, Desired.RUN, Observation.STARTING, null,
+            bootId(), uid, self, null, null, clock(), null, Role.EXEC, null,
         )
         try {
             store.write(record)
