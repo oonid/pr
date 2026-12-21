@@ -34,9 +34,9 @@ internal object ContainerLaunch {
 
     fun execArgs(alias: String, argv: List<String>, options: ExecOptions): List<String> =
         listOf("launch", alias, "--json", "--entrypoint", argv.first(), "--bind", StartOptions.DEV_BASIC) +
-            options.env.flatMap { (name, value) -> listOf("--env", "$name=$value") } +
+            options.env.toSortedMap().flatMap { (name, value) -> listOf("--env", "$name=$value") } +
             options.cwd?.let { listOf("--cwd", it) }.orEmpty() +
-            if (argv.size > 1) listOf("--") + argv.drop(1) else emptyList()
+            if (argv.size >= 1) listOf("--") + argv.drop(1) else emptyList()
 
     private fun common(options: StartOptions): List<String> =
         options.binds.sorted().flatMap { listOf("--bind", it) } +
