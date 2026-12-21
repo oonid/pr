@@ -134,14 +134,14 @@ class ContainerSupervisor(
     fun status(alias: String): ContainerStatus {
         if (!RuntimeStore.validAlias(alias)) return ContainerStatus(null, "")
         synchronized(lock) { runs[alias]?.let { return ContainerStatus(it.record, it.log.tail()) } }
-        val record = store.records(alias).lastOrNull { it.role == Role.MAIN } ?: return ContainerStatus(null, "")
+        val record = store.records(alias).lastOrNull() ?: return ContainerStatus(null, "")
         return ContainerStatus(record, tailOf(store.logFile(alias, record.instance)))
     }
 
     private suspend fun startLocked(alias: String, options: StartOptions): StartResult {
         synchronized(lock) { runs[alias] }?.let { return StartResult.AlreadyRunning(it.record.instance) }
         val unfinished = store.records(alias).filter { it.observation != Observation.ENDED }
-        unfinished.lastOrNull()
+        (unfinished.lastOrNull { it.role == Role.MAIN } ?: unfinished.lastOrNull())
             ?.let { return StartResult.AlreadyRunning(it.instance) }
         val record = RuntimeRecord(
             alias, newInstance(), store.nextGeneration(alias), Desired.RUN, Observation.STARTING, null,
