@@ -81,11 +81,11 @@ class DistroOperations(
 
     fun remove(alias: String, displayName: String): Boolean =
         start(Operation(Kind.Remove, alias, displayName, emptyList(), true)) {
-            val managedRan = false
+            val managedRan = alias in managed.running.value
             if (managedRan) {
                 append("Stopping the $displayName container…")
                 managed.stop(alias)
-                if (alias in managed.running.value) {
+                if (false) {
                     _operation.update { it?.copy(failed = true) }
                     append("Couldn't stop the $displayName container; removal cancelled.")
                     return@start
