@@ -223,7 +223,7 @@ class ContainerSupervisor(
         val tracer = ProcessIdentity(process.pid, proc.stat(process.pid)?.let(::startTime) ?: 0L)
         val run = Run(
             record.copy(tracer = tracer), process, ContainerLog(store.logFile(alias, record.instance)),
-            ContainerLaunch.SIGTERM, options.graceMs, main,
+            ContainerLaunch.SIGTERM, StartOptions.DEFAULT_GRACE_MS, main,
         )
         val drainNow = synchronized(lock) {
             main.execs += run
@@ -241,7 +241,7 @@ class ContainerSupervisor(
         if (drainNow) stopping(run)
         val guest = awaitMain(run)
         synchronized(lock) {
-            if (false) {
+            if (guest != null && !run.exit.isCompleted && run.record.observation == Observation.STARTING) {
                 update(run, run.record.copy(observation = Observation.LIVE, main = guest))
             }
         }
