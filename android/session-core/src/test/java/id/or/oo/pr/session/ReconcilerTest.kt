@@ -196,4 +196,27 @@ class ReconcilerTest {
         reconciler.reconcile()
         assertEquals(listOf(3L, 4L, 5L), stored().map { it.generation })
     }
+
+    @Test
+    fun aMainAndItsExecLeftLiveAreEachInterrupted() {
+        val main = record()
+        val exec = record(tracer = ProcessIdentity(4360, 40030), main = ProcessIdentity(4361, 40040))
+            .copy(instance = "e%031x".format(1), role = Role.EXEC, mainInstance = main.instance)
+        store.write(main)
+        store.write(exec)
+        val result = reconciler.reconcile().sortedBy { it.record.instance }
+        assertEquals(
+            listOf(Reconciled.Interrupted(interrupted(main, null)), Reconciled.Interrupted(interrupted(exec, null))),
+            result,
+        )
+    }
+
+    @Test
+    fun aSurvivingExecLeavesItUnresolved() {
+        val exec = record(tracer = ProcessIdentity(4360, 40030), main = null)
+            .copy(instance = "e%031x".format(1), role = Role.EXEC, mainInstance = "%032x".format(1))
+        store.write(exec)
+        proc.add(4360, ppid = 1, start = 40030, uid = uid)
+        assertEquals(listOf(Reconciled.Unresolved(exec)), reconciler.reconcile())
+    }
 }

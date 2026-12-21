@@ -37,6 +37,12 @@ sealed interface StopResult {
     data object NotRunning : StopResult
 }
 
+sealed interface ExecResult {
+    data class Ended(val instance: String, val outcome: Outcome, val log: String) : ExecResult
+    data class Failed(val instance: String?, val code: String, val message: String) : ExecResult
+    data object NotRunning : ExecResult
+}
+
 data class ContainerStatus(val record: RuntimeRecord?, val log: String)
 
 class ContainerSupervisor(
@@ -53,7 +59,7 @@ class ContainerSupervisor(
     private val mainWaitMs: Long = MAIN_WAIT_MS,
     private val killWaitMs: Long = KILL_WAIT_MS,
     private val pollMs: Long = POLL_MS,
-) {
+) : ManagedContainers {
 
     private class Run(var record: RuntimeRecord, val process: ContainerProcess, val log: ContainerLog, val stopSignal: Int, val graceMs: Long) {
         val exit = CompletableDeferred<Int>()
@@ -67,17 +73,19 @@ class ContainerSupervisor(
     private val processes = ProotProcesses(proc)
 
     private val _running = MutableStateFlow<List<String>>(emptyList())
-    val running: StateFlow<List<String>> = _running
+    override val running: StateFlow<List<String>> = _running
 
     suspend fun start(alias: String, options: StartOptions = StartOptions()): StartResult {
         if (!RuntimeStore.validAlias(alias)) return StartResult.Failed(null, INVALID_NAME, alias)
         return withContext(Dispatchers.IO) { aliasLock(alias).withLock { startLocked(alias, options) } }
     }
 
-    suspend fun stop(alias: String, graceMs: Long? = null): StopResult {
+    override suspend fun stop(alias: String, graceMs: Long?): StopResult {
         if (!RuntimeStore.validAlias(alias)) return StopResult.NotRunning
         return withContext(Dispatchers.IO) { aliasLock(alias).withLock { stopLocked(alias, graceMs) } }
     }
+
+    suspend fun exec(alias: String, argv: List<String>, options: ExecOptions = ExecOptions()): ExecResult = ExecResult.NotRunning
 
     suspend fun stopAll(): List<StopResult> = coroutineScope {
         synchronized(lock) { runs.keys.toList() }.map { async { stop(it) } }.awaitAll()
@@ -261,6 +269,7 @@ class ContainerSupervisor(
         const val INVALID_NAME = "INVALID_NAME"
         const val RECORD_UNWRITABLE = "RECORD_UNWRITABLE"
         const val PLAN_CANCELLED = "PLAN_CANCELLED"
+        const val NO_COMMAND = "NO_COMMAND"
         private const val BUFFER = 8192
     }
 }

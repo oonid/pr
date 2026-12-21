@@ -29,6 +29,25 @@ class ContainerLaunchTest {
     }
 
     @Test
+    fun anExecNamesItsProgramAsTheEntrypointWithBasicDevices() {
+        assertEquals(
+            listOf(
+                "launch", "box", "--json", "--entrypoint", "nginx", "--bind", "dev-basic",
+                "--env", "A=1", "--env", "B=2", "--cwd", "/srv", "--", "-t", "-q",
+            ),
+            ContainerLaunch.execArgs("box", listOf("nginx", "-t", "-q"), ExecOptions(env = mapOf("B" to "2", "A" to "1"), cwd = "/srv")),
+        )
+    }
+
+    @Test
+    fun anExecWithoutArgumentsPassesNoSeparator() {
+        assertEquals(
+            listOf("launch", "box", "--json", "--entrypoint", "/bin/true", "--bind", "dev-basic"),
+            ContainerLaunch.execArgs("box", listOf("/bin/true"), ExecOptions()),
+        )
+    }
+
+    @Test
     fun withoutBindsOrArgumentsOnlyTheNameIsPassed() {
         assertEquals(listOf("launch", "box", "--json"), ContainerLaunch.launchArgs("box", StartOptions(binds = emptySet())))
     }
