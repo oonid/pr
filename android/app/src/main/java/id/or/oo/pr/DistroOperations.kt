@@ -85,13 +85,13 @@ class DistroOperations(
             if (managedRan) {
                 append("Stopping the $displayName container…")
                 managed.stop(alias)
-                if (false) {
+                if (alias in managed.running.value) {
                     _operation.update { it?.copy(failed = true) }
                     append("Couldn't stop the $displayName container; removal cancelled.")
                     return@start
                 }
             }
-            if (alias in sessions.running.value && (!managedRan || sessions.isOpen(alias))) {
+            if (alias in sessions.running.value) {
                 append("Stopping the $displayName session…")
                 sessions.end(alias)
                 val stopped = withTimeoutOrNull(endTimeoutMs) { sessions.running.first { alias !in it } }
