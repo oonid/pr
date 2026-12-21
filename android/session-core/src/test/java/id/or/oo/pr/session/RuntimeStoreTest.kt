@@ -54,6 +54,14 @@ class RuntimeStoreTest {
     }
 
     @Test
+    fun recordsOfOneGenerationFollowTheirRequestTime() {
+        listOf(3L, 5L, 1L, 4L, 2L).forEachIndexed { n, requested ->
+            store.write(record(generation = 1).copy(instance = "e%031x".format(n), requestedAt = requested))
+        }
+        assertEquals(listOf(1L, 2L, 3L, 4L, 5L), store.records("a1-nginx").map { it.requestedAt })
+    }
+
+    @Test
     fun theNextGenerationFollowsTheHighest() {
         assertEquals(1L, store.nextGeneration("a1-nginx"))
         listOf(2L, 7L).forEach { store.write(record(generation = it)) }
