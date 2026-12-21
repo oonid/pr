@@ -6,7 +6,7 @@ PR back.
 
 | Step | Branch | Status |
 |------|--------|--------|
-| 1. Run leases: proot `--lease-fd`, pr-cli leases for `login`, `launch`, `test` and `copy`, `CONTAINER_BUSY`, the in-use message, two `exit` suite cases (§4–§6) | `m3b/lease` | In progress: PR #99 |
+| 1. Run leases: proot `--lease-fd`, pr-cli leases for `login`, `launch`, `test` and `copy`, `CONTAINER_BUSY`, the in-use message, two `exit` suite cases (§4–§6) | `m3b/lease` | Done 2026-12-21: PR #99, request 028 |
 | 2. Supervisor `exec`, record fields, drain, crash-window tests, the app's Remove (§7–§10) | `m3b/exec` | Not started |
 | 3. Harness additions and device request (§12) | `m3b/harness` | Not started |
 
@@ -35,5 +35,24 @@ The `exit` suite gains two cases on a scratch directory under the proot cache
 - **a killed tracer releases the lease:** an exclusive lock fails while proot runs and succeeds
   within 2 s of SIGKILL to proot.
 
-Commits: `09c90f7` passes the descriptor without `--lease-fd` (the device red: the guest holds
-it); the next adds proot's option and pr-cli's flag (green).
+Commits: `09c90f7` and its binaries `32eca9a` pass the descriptor without `--lease-fd` (the
+device red: the guest holds it); `b83ae87` adds proot's option and pr-cli's flag, and
+`baea7d8` carries both binaries (green).
+
+## Request 028 (step 1 on the device)
+
+Run 2026-12-21 on the same phone as 026 and 027 (Android 17), over `adb`, with no hand action
+on the phone; result in `~/nomad-requests/028-device-m3b-lease.result.md`.
+
+| Check | Result |
+|-------|--------|
+| Red build (`32eca9a`), `pr-cli test alpine -s exit` | 6/7, exit 1: "the guest does not inherit the lease: guest processes … hold the lease"; "a killed tracer releases the lease" passes |
+| Head build (`baea7d8`), the same suite | 7/7, exit 0 |
+| The app's Test, head build | **94/94** on `alpine:latest` and on Ubuntu 26.04.1 |
+| `login m3b-scratch -- sleep 120` held | proot's fd 3 is `containers/m3b-scratch`; the guest `sleep` has only fds 0–2 (`/dev/null`) |
+| `remove m3b-scratch` while held | exit 1, "'m3b-scratch' is in use: a session, a running container, a test or a backup holds it. Stop it and try again."; `list` still has it |
+| SIGKILL to that proot, then `remove` | the `sleep` went with it; `remove` exit 0, and `list` no longer has it |
+
+A `login`'s proot shows as `proot` in `ps`, not `libproot.so` (pr-cli execs it through the
+`proot` link in `usr/bin`); request 028's lookup by the library name found nothing, and the
+operator read the descriptors by PID instead.
