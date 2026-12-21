@@ -223,7 +223,7 @@ class ContainerSupervisor(
         val tracer = ProcessIdentity(process.pid, proc.stat(process.pid)?.let(::startTime) ?: 0L)
         val run = Run(
             record.copy(tracer = tracer), process, ContainerLog(store.logFile(alias, record.instance)),
-            ContainerLaunch.SIGTERM, StartOptions.DEFAULT_GRACE_MS, main,
+            ContainerLaunch.SIGTERM, options.graceMs, main,
         )
         val drainNow = synchronized(lock) {
             main.execs += run

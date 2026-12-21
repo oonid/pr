@@ -46,7 +46,7 @@ class RuntimeStore(private val root: File) {
         val dir = dir(alias)
         records(alias)
             .filter { it.observation == Observation.ENDED }
-            .groupBy { it.role }
+            .groupBy { 0 }
             .values
             .flatMap { ended ->
                 ended.sortedWith(compareByDescending<RuntimeRecord> { it.generation }.thenByDescending { it.requestedAt }).drop(keepEnded)
