@@ -139,7 +139,6 @@ class ContainerSupervisor(
     }
 
     private suspend fun startLocked(alias: String, options: StartOptions): StartResult {
-        synchronized(lock) { runs[alias] }?.let { return StartResult.AlreadyRunning(it.record.instance) }
         val unfinished = store.records(alias).filter { it.observation != Observation.ENDED }
         (unfinished.lastOrNull { it.role == Role.MAIN } ?: unfinished.lastOrNull())
             ?.let { return StartResult.AlreadyRunning(it.instance) }
@@ -351,7 +350,7 @@ class ContainerSupervisor(
         update(run, run.record.copy(observation = Observation.ENDED, outcome = outcome, endedAt = clock()))
         run.result.complete(outcome)
         val main = run.parent?.also { it.execs.remove(run) } ?: run
-        if (main.record.observation == Observation.ENDED && runs[alias] === main) {
+        if (main.record.observation == Observation.ENDED && main.execs.isEmpty() && runs[alias] === main) {
             runs.remove(alias)
             _running.value = runs.keys.sorted()
         }
