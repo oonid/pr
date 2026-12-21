@@ -118,6 +118,7 @@ class ContainerSupervisor(
                 is Admission.Admitted -> admission.run
             }
             return when (val outcome = run.result.await()) {
+                is Outcome.Failed -> ExecResult.Failed(run.record.instance, outcome.code, outcome.message)
                 else -> ExecResult.Ended(run.record.instance, outcome, run.log.tail())
             }
         } catch (e: CancellationException) {
@@ -292,7 +293,6 @@ class ContainerSupervisor(
             }
             current to current.execs.map(::stopping)
         }
-        execs.awaitAll()
         synchronized(lock) {
             if (run.record.observation == Observation.ENDED) return StopResult.Ended(run.record.outcome ?: Outcome.Unknown)
         }
