@@ -61,7 +61,7 @@ object RuntimeRecordJson {
         .put("requested_at", record.requestedAt)
         .put("ended_at", record.endedAt ?: JSONObject.NULL)
         .put("role", record.role.name.lowercase())
-        .put("main_instance", record.mainInstance ?: JSONObject.NULL)
+        .apply { record.mainInstance?.let { put("main_instance", it) } }
         .toString()
 
     fun decode(text: String): RuntimeRecord? = runCatching {
