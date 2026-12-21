@@ -102,7 +102,7 @@ class ContainerSupervisor(
 
     override suspend fun stop(alias: String, graceMs: Long?): StopResult {
         if (!RuntimeStore.validAlias(alias)) return StopResult.NotRunning
-        return scope.async { aliasLock(alias).withLock { stopLocked(alias, graceMs) } }.await()
+        return withContext(Dispatchers.IO) { aliasLock(alias).withLock { stopLocked(alias, graceMs) } }
     }
 
     suspend fun exec(alias: String, argv: List<String>, options: ExecOptions = ExecOptions()): ExecResult {
@@ -327,6 +327,7 @@ class ContainerSupervisor(
             }
             run.unresolved = true
             update(run, run.record.copy(outcome = Outcome.Unknown))
+            run.result.complete(Outcome.Unknown)
         }
         return Outcome.Unknown
     }
