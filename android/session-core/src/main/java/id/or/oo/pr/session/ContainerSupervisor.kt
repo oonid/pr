@@ -122,7 +122,6 @@ class ContainerSupervisor(
                 else -> ExecResult.Ended(run.record.instance, outcome, run.log.tail())
             }
         } catch (e: CancellationException) {
-            admitted?.let { withContext(NonCancellable) { stopping(it).await() } }
             throw e
         }
     }
@@ -238,6 +237,7 @@ class ContainerSupervisor(
                 finish(alias, run, ContainerLaunch.exitOutcome(status, lastLine))
             }
         }
+        if (drainNow) stopping(run)
         val guest = awaitMain(run)
         synchronized(lock) {
             if (guest != null && !run.exit.isCompleted && run.record.observation == Observation.STARTING) {
