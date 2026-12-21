@@ -73,6 +73,7 @@ class App : Application(), ProotHost, SessionHost {
         DistroOperations(
             PrCliCommand(this),
             sessions,
+            supervisor,
             CoroutineScope(SupervisorJob() + Dispatchers.Default),
             containers::contains,
             containers::isUnfinished,

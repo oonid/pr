@@ -2,6 +2,7 @@ package id.or.oo.pr.session
 
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Test
 
@@ -50,6 +51,32 @@ class RuntimeRecordJsonTest {
     @Test
     fun aStartingRecordWithoutProcessesOrBootSurvivesARoundTrip() =
         roundTrip(live.copy(observation = Observation.STARTING, tracer = null, main = null, bootId = null))
+
+    @Test
+    fun anExecRecordKeepsItsRoleAndMain() {
+        val exec = live.copy(instance = "fedcba9876543210fedcba9876543210", role = Role.EXEC, mainInstance = live.instance)
+        roundTrip(exec)
+        val json = JSONObject(RuntimeRecordJson.encode(exec))
+        assertEquals("exec", json.getString("role"))
+        assertEquals(live.instance, json.getString("main_instance"))
+    }
+
+    @Test
+    fun aMainRecordSaysSoAndNamesNoMain() {
+        val json = JSONObject(RuntimeRecordJson.encode(live))
+        assertEquals("main", json.getString("role"))
+        assertFalse(json.has("main_instance"))
+    }
+
+    @Test
+    fun aRecordWrittenBeforeRolesReadsAsAMain() {
+        val json = JSONObject(RuntimeRecordJson.encode(live))
+        json.remove("role")
+        json.remove("main_instance")
+        assertEquals(live, RuntimeRecordJson.decode(json.toString()))
+        assertEquals(Role.MAIN, live.role)
+        assertNull(live.mainInstance)
+    }
 
     @Test
     fun theSchemaIsWritten() {

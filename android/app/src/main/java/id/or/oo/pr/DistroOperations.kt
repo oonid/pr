@@ -1,6 +1,7 @@
 package id.or.oo.pr
 
 import id.or.oo.pr.session.DistroCommand
+import id.or.oo.pr.session.ManagedContainers
 import id.or.oo.pr.session.ManagedSession
 import id.or.oo.pr.session.SessionManager
 import kotlinx.coroutines.CancellationException
@@ -29,6 +30,7 @@ fun DistroOperations.Operation.endState(): EndState? = when {
 class DistroOperations(
     private val command: DistroCommand,
     private val sessions: SessionManager,
+    private val managed: ManagedContainers,
     private val scope: CoroutineScope,
     private val isInstalled: (String) -> Boolean,
     private val isUnfinished: (String) -> Boolean,
@@ -79,7 +81,16 @@ class DistroOperations(
 
     fun remove(alias: String, displayName: String): Boolean =
         start(Operation(Kind.Remove, alias, displayName, emptyList(), true)) {
-            if (alias in sessions.running.value) {
+            if (alias in managed.running.value) {
+                append("Stopping the $displayName container…")
+                managed.stop(alias)
+                if (alias in managed.running.value) {
+                    _operation.update { it?.copy(failed = true) }
+                    append("Couldn't stop the $displayName container; removal cancelled.")
+                    return@start
+                }
+            }
+            if (alias in sessions.running.value && sessions.isOpen(alias)) {
                 append("Stopping the $displayName session…")
                 sessions.end(alias)
                 val stopped = withTimeoutOrNull(endTimeoutMs) { sessions.running.first { alias !in it } }

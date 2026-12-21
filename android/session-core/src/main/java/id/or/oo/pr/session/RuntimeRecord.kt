@@ -8,6 +8,8 @@ enum class Desired { RUN, STOP }
 
 enum class Observation { STARTING, LIVE, DRAINING, ENDED }
 
+enum class Role { MAIN, EXEC }
+
 sealed interface ExitContext {
     data object Reboot : ExitContext
     data class AppExit(val pid: Int, val reason: Int, val status: Int, val description: String?, val timestamp: Long) : ExitContext
@@ -36,6 +38,8 @@ data class RuntimeRecord(
     val main: ProcessIdentity?,
     val requestedAt: Long,
     val endedAt: Long?,
+    val role: Role = Role.MAIN,
+    val mainInstance: String? = null,
 )
 
 object RuntimeRecordJson {
@@ -56,6 +60,8 @@ object RuntimeRecordJson {
         .put("main", record.main?.let(::identityJson) ?: JSONObject.NULL)
         .put("requested_at", record.requestedAt)
         .put("ended_at", record.endedAt ?: JSONObject.NULL)
+        .put("role", record.role.name.lowercase())
+        .apply { record.mainInstance?.let { put("main_instance", it) } }
         .toString()
 
     fun decode(text: String): RuntimeRecord? = runCatching {
@@ -75,6 +81,8 @@ object RuntimeRecordJson {
             main = json.optObject("main")?.let(::identityOf),
             requestedAt = json.getLong("requested_at"),
             endedAt = if (json.isNull("ended_at")) null else json.getLong("ended_at"),
+            role = Role.valueOf(json.optString("role", "main").uppercase()),
+            mainInstance = if (json.has("main_instance") && !json.isNull("main_instance")) json.getString("main_instance") else null,
         )
     }.getOrNull()
 
