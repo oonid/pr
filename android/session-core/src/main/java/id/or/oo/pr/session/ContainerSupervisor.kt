@@ -139,8 +139,9 @@ class ContainerSupervisor(
     }
 
     private suspend fun startLocked(alias: String, options: StartOptions): StartResult {
+        synchronized(lock) { runs[alias] }?.let { return StartResult.AlreadyRunning(it.record.instance) }
         val unfinished = store.records(alias).filter { it.observation != Observation.ENDED }
-        (unfinished.lastOrNull { it.role == Role.MAIN } ?: unfinished.lastOrNull())
+        unfinished.lastOrNull()
             ?.let { return StartResult.AlreadyRunning(it.instance) }
         val record = RuntimeRecord(
             alias, newInstance(), store.nextGeneration(alias), Desired.RUN, Observation.STARTING, null,
