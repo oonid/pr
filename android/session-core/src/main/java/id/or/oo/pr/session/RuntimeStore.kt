@@ -46,10 +46,10 @@ class RuntimeStore(private val root: File) {
         val dir = dir(alias)
         records(alias)
             .filter { it.observation == Observation.ENDED }
-            .groupBy { 0 }
+            .groupBy { it.role }
             .values
             .flatMap { ended ->
-                ended.sortedWith(compareByDescending<RuntimeRecord> { it.generation }.thenByDescending { it.requestedAt }).drop(keepEnded)
+                ended.sortedWith(compareByDescending<RuntimeRecord> { it.generation }).drop(keepEnded)
             }
             .forEach { record ->
                 dir.listFiles().orEmpty()
