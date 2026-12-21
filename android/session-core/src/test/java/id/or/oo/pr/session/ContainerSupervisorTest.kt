@@ -37,6 +37,7 @@ class ContainerSupervisorTest {
     private val tracer = ProcessIdentity(5000, 50000)
     private val main = ProcessIdentity(5001, 50010)
     private val now = 1797760000000L
+    @Volatile private var tick = now
 
     private var planLines = listOf(plan(null))
     private var planError: Exception? = null
@@ -84,7 +85,7 @@ class ContainerSupervisorTest {
             self = self,
             uid = 10200,
             bootId = { "boot-a" },
-            clock = { now },
+            clock = { tick },
             newInstance = { "%032x".format(++instances) },
             mainWaitMs = 2_000,
             killWaitMs = 100,
@@ -482,6 +483,7 @@ class ContainerSupervisorTest {
     @Test
     fun theStatusShowsTheMainRatherThanAnExec() = runBlocking {
         supervisor.start("box")
+        tick = now + 1
         val result = async(Dispatchers.IO) { supervisor.exec("box", listOf("true")) }
         awaitExecLive()
         execProcess.exit(0)
@@ -510,5 +512,37 @@ class ContainerSupervisorTest {
         supervisor.start("box")
         assertEquals(ExecResult.Failed(null, ContainerSupervisor.NO_COMMAND, ""), supervisor.exec("box", emptyList()))
         assertEquals(1, spawned.size)
+    }
+
+    @Test
+    fun aStopWhileTheEndedMainDrainsKeepsTheMainsOutcome() = runBlocking {
+        onSignal = { pid, number -> if (pid == execMain.pid && number == ContainerLaunch.SIGKILL) execProcess.exit(137) }
+        supervisor.start("box")
+        val result = async(Dispatchers.IO) { supervisor.exec("box", listOf("sleep", "3600"), ExecOptions(graceMs = 1_000)) }
+        awaitExecLive()
+        process.exit(0)
+        eventually { execMain.pid to ContainerLaunch.SIGTERM in signals }
+        assertEquals(StopResult.Ended(Outcome.Exited(0, null)), supervisor.stop("box"))
+        assertEquals(listOf(execMain.pid to ContainerLaunch.SIGTERM, execMain.pid to ContainerLaunch.SIGKILL), signals.toList())
+        assertEquals(Outcome.Exited(0, null), store.records("box").single { it.role == Role.MAIN }.outcome)
+        assertEquals(Outcome.Killed, (result.await() as ExecResult.Ended).outcome)
+        assertEquals(emptyList<String>(), supervisor.running.value)
+    }
+
+    @Test
+    fun aMainLeftByAnotherAppProcessIsNamedBeforeItsExec() = runBlocking {
+        val app = ProcessIdentity(4200, 30000)
+        val leftMain = RuntimeRecord(
+            "box", instance(76), 1, Desired.RUN, Observation.LIVE, null, "boot-a", 10200,
+            app, ProcessIdentity(4210, 30010), ProcessIdentity(4211, 30020), now - 10, null,
+        )
+        val leftExec = RuntimeRecord(
+            "box", instance(77), 1, Desired.RUN, Observation.LIVE, null, "boot-a", 10200,
+            app, ProcessIdentity(4220, 30030), ProcessIdentity(4221, 30040), now - 5, null,
+            role = Role.EXEC, mainInstance = instance(76),
+        )
+        store.write(leftExec)
+        store.write(leftMain)
+        assertEquals(StartResult.AlreadyRunning(instance(76)), supervisor.start("box"))
     }
 }
