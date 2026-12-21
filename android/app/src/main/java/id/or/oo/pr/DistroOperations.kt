@@ -1,6 +1,7 @@
 package id.or.oo.pr
 
 import id.or.oo.pr.session.DistroCommand
+import id.or.oo.pr.session.ManagedContainers
 import id.or.oo.pr.session.ManagedSession
 import id.or.oo.pr.session.SessionManager
 import kotlinx.coroutines.CancellationException
@@ -29,6 +30,7 @@ fun DistroOperations.Operation.endState(): EndState? = when {
 class DistroOperations(
     private val command: DistroCommand,
     private val sessions: SessionManager,
+    private val managed: ManagedContainers,
     private val scope: CoroutineScope,
     private val isInstalled: (String) -> Boolean,
     private val isUnfinished: (String) -> Boolean,
