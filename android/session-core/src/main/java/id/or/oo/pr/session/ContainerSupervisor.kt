@@ -306,6 +306,7 @@ class ContainerSupervisor(
 
     private suspend fun stopExec(run: Run): Outcome {
         synchronized(lock) {
+            if (run.record.observation == Observation.ENDED) return run.record.outcome ?: Outcome.Unknown
             run.stopping = true
             update(run, run.record.copy(desired = Desired.STOP, observation = Observation.DRAINING))
         }
@@ -326,7 +327,6 @@ class ContainerSupervisor(
             }
             run.unresolved = true
             update(run, run.record.copy(outcome = Outcome.Unknown))
-            run.result.complete(Outcome.Unknown)
         }
         return Outcome.Unknown
     }
