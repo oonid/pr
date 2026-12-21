@@ -3,8 +3,11 @@ package id.or.oo.pr
 import id.or.oo.pr.DistroOperations.Kind
 import id.or.oo.pr.session.DistroCommand
 import id.or.oo.pr.session.FakePty
+import id.or.oo.pr.session.ManagedContainers
 import id.or.oo.pr.session.ManagedSession
+import id.or.oo.pr.session.Outcome
 import id.or.oo.pr.session.SessionManager
+import id.or.oo.pr.session.StopResult
 import id.or.oo.pr.session.eventually
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -12,6 +15,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
@@ -63,6 +68,29 @@ class DistroOperationsTest {
         }
     }
 
+    private inner class FakeContainers : ManagedContainers {
+        override val running = MutableStateFlow(emptyList<String>())
+        val stops = CopyOnWriteArrayList<String>()
+        @Volatile var drains = false
+
+        override suspend fun stop(alias: String, graceMs: Long?): StopResult {
+            stops += alias
+            if (alias !in running.value) return StopResult.NotRunning
+            if (drains) return StopResult.Ended(Outcome.Unknown)
+            running.value = running.value - alias
+            scope.launch {
+                delay(100)
+                sessions.setManaged(running.value)
+            }
+            return StopResult.Ended(Outcome.Stopped)
+        }
+
+        fun run(alias: String) {
+            running.value = running.value + alias
+            sessions.setManaged(running.value)
+        }
+    }
+
     private val ptys = ConcurrentHashMap<String, FakePty>()
     @Volatile private var endGraceMs = 100L
 
@@ -78,12 +106,13 @@ class DistroOperationsTest {
     ) { _, _ -> }
 
     private val command = FakeCommand().also { it.sessions = sessions }
+    private val containers = FakeContainers()
     private val installed: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val unfinished: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     private fun operations(endTimeoutMs: Long = ManagedSession.END_TIMEOUT_MS) =
-        DistroOperations(command, sessions, scope, { it in installed }, { it in unfinished }, { unfinished.toSet() }, endTimeoutMs)
+        DistroOperations(command, sessions, containers, scope, { it in installed }, { it in unfinished }, { unfinished.toSet() }, endTimeoutMs)
 
     private fun DistroOperations.awaitFinished(): DistroOperations.Operation {
         eventually { operation.value?.running == false }
@@ -454,6 +483,91 @@ class DistroOperationsTest {
     }
 
     @Test
+    fun removeStopsARunningContainerThroughTheSupervisorFirst() {
+        containers.run("alpine")
+        val ops = operations()
+
+        assertTrue(ops.remove("alpine", "alpine:latest"))
+
+        val done = ops.awaitFinished()
+        assertEquals(
+            listOf("Removing alpine:latest…", "Stopping the alpine:latest container…", "Done."),
+            done.lines,
+        )
+        assertEquals(listOf("alpine"), containers.stops)
+        assertEquals(listOf(listOf("remove", "alpine")), command.calls)
+    }
+
+    @Test
+    fun removeIsCancelledWhenTheContainerKeepsDraining() {
+        containers.run("alpine")
+        containers.drains = true
+        val ops = operations()
+
+        assertTrue(ops.remove("alpine", "alpine:latest"))
+
+        val done = ops.awaitFinished()
+        assertEquals(
+            listOf(
+                "Removing alpine:latest…",
+                "Stopping the alpine:latest container…",
+                "Couldn't stop the alpine:latest container; removal cancelled.",
+            ),
+            done.lines,
+        )
+        assertEquals(EndState.Failed, done.endState())
+        assertTrue(command.calls.isEmpty())
+    }
+
+    @Test
+    fun removeStopsTheContainerThenEndsATerminalSession() {
+        containers.run("alpine")
+        sessions.open("alpine")
+        val ops = operations()
+
+        assertTrue(ops.remove("alpine", "alpine:latest"))
+
+        val done = ops.awaitFinished()
+        assertEquals(
+            listOf(
+                "Removing alpine:latest…",
+                "Stopping the alpine:latest container…",
+                "Stopping the alpine:latest session…",
+                "Done.",
+            ),
+            done.lines,
+        )
+        assertTrue(ptys.getValue("alpine").eofSent)
+        assertEquals(listOf(listOf("remove", "alpine")), command.calls)
+    }
+
+    @Test
+    fun removeOfAContainerThatIsNotRunningDoesNotStopAnything() {
+        containers.run("ubuntu")
+        val ops = operations()
+
+        assertTrue(ops.remove("alpine", "alpine:latest"))
+
+        ops.awaitFinished()
+        assertTrue(containers.stops.isEmpty())
+        assertEquals(listOf(listOf("remove", "alpine")), command.calls)
+    }
+
+    @Test
+    fun removeShowsPrClisMessageWhenSomethingElseHoldsTheContainer() {
+        val held = "[! 'alpine' is in use: a session, a running container, a test or a backup holds it. Stop it and try again."
+        command.linesFor = mapOf("remove" to listOf(held, "Error: in use"))
+        command.exitCode = 1
+        val ops = operations()
+
+        assertTrue(ops.remove("alpine", "alpine:latest"))
+
+        val done = ops.awaitFinished()
+        assertEquals(listOf("Removing alpine:latest…", held, "Error: in use", "Exit code: 1"), done.lines)
+        assertEquals(EndState.Failed, done.endState())
+    }
+
+    @Test
     fun cancelDuringRemovesWaitNeverRunsRemove() {
         endGraceMs = 5_000
         sessions.open("alpine")
@@ -497,7 +611,7 @@ class DistroOperationsTest {
     fun aCancelBeforeTheWorkStartsStillFinishes() {
         val queued = CopyOnWriteArrayList<Runnable>()
         val held = CoroutineScope(SupervisorJob() + Executor { queued += it }.asCoroutineDispatcher())
-        val ops = DistroOperations(command, sessions, held, { it in installed }, { it in unfinished }, { unfinished.toSet() })
+        val ops = DistroOperations(command, sessions, containers, held, { it in installed }, { it in unfinished }, { unfinished.toSet() })
         ops.test("alpine", "alpine:latest")
 
         ops.cancel()
