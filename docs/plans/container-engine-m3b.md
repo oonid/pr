@@ -7,7 +7,7 @@ PR back.
 | Step | Branch | Status |
 |------|--------|--------|
 | 1. Run leases: proot `--lease-fd`, pr-cli leases for `login`, `launch`, `test` and `copy`, `CONTAINER_BUSY`, the in-use message, two `exit` suite cases (§4–§6) | `m3b/lease` | Done 2026-12-21: PR #99, request 028 |
-| 2. Supervisor `exec`, record fields, drain, crash-window tests, the app's Remove (§7–§10) | `m3b/exec` | Not started |
+| 2. Supervisor `exec`, record fields, drain, crash-window tests, the app's Remove (§7–§10) | `m3b/exec` | In progress: PR #100 |
 | 3. Harness additions and device request (§12) | `m3b/harness` | Not started |
 
 ## Step 1: run leases
@@ -56,3 +56,56 @@ on the phone; result in `~/nomad-requests/028-device-m3b-lease.result.md`.
 A `login`'s proot shows as `proot` in `ps`, not `libproot.so` (pr-cli execs it through the
 `proot` link in `usr/bin`); request 028's lookup by the library name found nothing, and the
 operator read the descriptors by PID instead.
+
+## Step 2: exec, drain and the app's Remove
+
+`ContainerSupervisor.exec(alias, argv, options)` (§7) admits a command only beside a main that
+is `live`; a main still starting, draining, ended or left by another app process answers
+`NotRunning`. Under the alias's mutex it writes the exec's record (`role: exec`,
+`main_instance`, the main's generation), spawns `pr-cli launch <alias> --json --entrypoint
+<argv[0]> --bind dev-basic [--env K=V]… [--cwd D] [-- <argv[1..]>]` and finds the guest's first
+process as for a main, then releases the mutex and waits. The answer is `Ended` with the
+outcome and the 4 KiB log tail, or `Failed` for a launch error (`CONTAINER_BUSY` among them).
+Cancelling the call stops the command and records it.
+
+| Event | What happens |
+|-------|--------------|
+| `stop` | The main is marked draining (`desired: stop`); every live exec gets SIGTERM, its own grace, SIGKILL, then the tracer backstop, in parallel; then the main gets its M3a sequence |
+| The main ends by itself | Its record is written ended, and its execs are stopped the same way; the alias stays in `running` and `start` answers `AlreadyRunning` with the main's instance until the last exec has ended |
+| An exec left `unknown` | The alias stays draining until its tracer exits; the exec's caller gets `Ended(unknown)` |
+| An exec admitted as the main ends | It is stopped as soon as it is registered |
+
+Two choices made while building it:
+
+- **`stop` runs in the supervisor's own scope.** A caller cancelled mid-stop (the app's Remove
+  cancelled, for example) used to leave the run marked stopping, which the exit watcher then
+  never finished. The stop now carries on and records its outcome.
+- **Records:** `role` is always written; `main_instance` only for an exec. Pruning keeps three
+  ended runs per role. Records are read in generation order, then request order, since execs
+  share their main's generation; `status` shows the newest main.
+
+**The app's Remove** (§10): `DistroOperations` takes the supervisor as `ManagedContainers`.
+For a container it runs, Remove shows "Stopping the <name> container…", stops it, and cancels
+with "Couldn't stop the <name> container; removal cancelled." if it is still running
+afterwards. A terminal session is then ended as before. The session step is skipped when only
+the supervisor's container was running, because `SessionManager` learns of the stop a moment
+later.
+
+**Crash windows** (§9), on the JVM:
+
+| Row | Test |
+|-----|------|
+| record written, no spawn or tracer | `ReconcilerTest.aStartingRunWithoutProcessesWasInterruptedWhenItsAppIsGone` (M3a) |
+| tracer recorded, tracer gone or alive | `aRunWhoseProcessesAreGoneWasInterrupted…`, `aSurvivingTracerLeavesTheRunUnresolvedAndUntouched` (M3a) |
+| `draining` | `aDrainingRunIsReconciledLikeALiveOne` (M3a) |
+| main and execs live | `aMainAndItsExecLeftLiveAreEachInterrupted`, `aSurvivingExecLeavesItUnresolved` (new) |
+| an unresolved exec blocks `start` and `exec` | `ContainerSupervisorTest.anExecLeftByAnotherAppProcessBlocksStartAndExec` (new) |
+
+Tests: session-core 327 → 350 (supervisor 14, records 3, store 2, reconcile 2, launch
+arguments 2), app 72 → 77 (Remove 5).
+
+Commits: `d20476b` and `615af14` are the tests with stubs (CI red: 16 of 347 session-core tests,
+then 3 of 77 app tests, fail); `42deaf7` and `8c50989` implement them; `ca4bafe` drops a
+flag that repeated the record's observation. From the mutation check: `75db833` adds three
+tests (red: records of one generation came back in directory order), `2a3f03b` orders them by
+request time within a generation, and `4354d75` drops a redundant condition in Remove.

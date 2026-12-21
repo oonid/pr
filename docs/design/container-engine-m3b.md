@@ -219,8 +219,8 @@ explicit `stop`, as in M3a.
 
 `DistroOperations.remove` first asks the supervisor whether the alias has a managed main. If it
 has, it calls `stop(alias)` and waits for `Ended`; on `NotRunning` it continues, and if the
-container is still draining afterwards it cancels with "Couldn't stop the container; removal
-cancelled." Terminal sessions are ended as today. If `pr-cli remove` still meets a holder (a
+container is still draining afterwards it cancels with "Couldn't stop the <name> container;
+removal cancelled." Terminal sessions are ended as today. If `pr-cli remove` still meets a holder (a
 session the app does not own, a backup), the message from §4 is shown in the operation's lines.
 
 ## 11. Testing
