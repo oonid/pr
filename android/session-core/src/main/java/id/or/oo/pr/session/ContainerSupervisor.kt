@@ -118,10 +118,10 @@ class ContainerSupervisor(
                 is Admission.Admitted -> admission.run
             }
             return when (val outcome = run.result.await()) {
-                is Outcome.Failed -> ExecResult.Failed(run.record.instance, outcome.code, outcome.message)
                 else -> ExecResult.Ended(run.record.instance, outcome, run.log.tail())
             }
         } catch (e: CancellationException) {
+            admitted?.let { withContext(NonCancellable) { stopping(it).await() } }
             throw e
         }
     }
