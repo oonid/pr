@@ -30,7 +30,7 @@ class RuntimeStore(private val root: File) {
                     ?.let(RuntimeRecordJson::decode)
                     ?.takeIf { it.alias == alias && "${it.instance}.json" == file.name }
             }
-            .sortedWith(compareBy<RuntimeRecord> { it.generation }.thenBy { it.requestedAt })
+            .sortedWith(compareBy<RuntimeRecord> { it.generation })
 
     fun aliases(): List<String> =
         root.listFiles().orEmpty()
@@ -49,7 +49,7 @@ class RuntimeStore(private val root: File) {
             .groupBy { it.role }
             .values
             .flatMap { ended ->
-                ended.sortedWith(compareByDescending<RuntimeRecord> { it.generation }).drop(keepEnded)
+                ended.sortedWith(compareByDescending<RuntimeRecord> { it.generation }.thenByDescending { it.requestedAt }).drop(keepEnded)
             }
             .forEach { record ->
                 dir.listFiles().orEmpty()
