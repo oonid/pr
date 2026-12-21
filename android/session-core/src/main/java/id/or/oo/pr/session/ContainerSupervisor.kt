@@ -206,7 +206,7 @@ class ContainerSupervisor(
         } ?: return Admission.Refused(ExecResult.NotRunning)
         val record = RuntimeRecord(
             alias, newInstance(), main.record.generation, Desired.RUN, Observation.STARTING, null,
-            bootId(), uid, self, null, null, clock(), null, Role.EXEC, null,
+            bootId(), uid, self, null, null, clock(), null, Role.EXEC, main.record.instance,
         )
         try {
             store.write(record)
@@ -238,7 +238,6 @@ class ContainerSupervisor(
                 finish(alias, run, ContainerLaunch.exitOutcome(status, lastLine))
             }
         }
-        if (drainNow) stopping(run)
         val guest = awaitMain(run)
         synchronized(lock) {
             if (guest != null && !run.exit.isCompleted && run.record.observation == Observation.STARTING) {
