@@ -202,10 +202,10 @@ class ContainerSupervisor(
 
     private suspend fun admit(alias: String, argv: List<String>, options: ExecOptions, onSpawned: (Run) -> Unit): Admission {
         val main = synchronized(lock) {
-            runs[alias]?.takeIf { it.record.observation != Observation.ENDED }
+            runs[alias]?.takeIf { it.record.observation == Observation.LIVE }
         } ?: return Admission.Refused(ExecResult.NotRunning)
         val record = RuntimeRecord(
-            alias, newInstance(), main.record.generation, Desired.RUN, Observation.STARTING, null,
+            alias, newInstance(), store.nextGeneration(alias), Desired.RUN, Observation.STARTING, null,
             bootId(), uid, self, null, null, clock(), null, Role.EXEC, main.record.instance,
         )
         try {
