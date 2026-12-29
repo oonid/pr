@@ -8,7 +8,7 @@ PR back.
 |------|--------|--------|
 | 1. Run leases: proot `--lease-fd`, pr-cli leases for `login`, `launch`, `test` and `copy`, `CONTAINER_BUSY`, the in-use message, two `exit` suite cases (§4–§6) | `m3b/lease` | Done 2026-12-21: PR #99, request 028 |
 | 2. Supervisor `exec`, record fields, drain, crash-window tests, the app's Remove (§7–§10) | `m3b/exec` | Done 2026-12-29: PR #100, request 051 |
-| 3. Harness additions and device request (§12) | `m3b/harness` | In progress: PR #102; request 051 ran nine of ten checks as expected, `install-race` again in request 055 |
+| 3. Harness additions and device request (§12) | `m3b/harness` | Done 2026-12-29: PR #102, requests 051 and 055 |
 
 ## Step 1: run leases
 
@@ -148,7 +148,7 @@ the app's Test; result in `~/nomad-requests/051-device-m3b-exec.result.md`. Comm
 | `exec-stop` | the exec proot holds `containers/a1-nginx`; the exec ended 58 ms before nginx; nothing left |
 | `exec-drain` | `brief` exited 3, the exec was `Stopped` 7 ms after the main ended; the next `start` is `Started` |
 | `exec-kill-app` | after the reopen, two `Interrupted` records for `a1-nginx`, one `main`, one `exec` |
-| `install-race` | **1 `Started` counted during the install**, in the requested run and in one of four more (below) |
+| `install-race` | 1 `Started` counted during the install, in the requested run and in one of four more; a harness count, settled by request 055 (below) |
 | The app's Test, this commit | **94/94** on `alpine:latest` and on Ubuntu 26.04.1 |
 
 `exec-test`'s `nginx -t` ended 56 ms before the harness read its descriptors; the exec lease is
@@ -170,3 +170,27 @@ The harness now reads the marker before and after each start:
 returned (the marker is not put back during an install, so it was there throughout), and
 `started_at_finish` one with the marker there before and gone after, reported with its record.
 Request 055 runs `install-race` five times with it.
+
+## Request 055 (`install-race` against the install marker)
+
+Run 2026-12-29 on the same phone and boot as 051, commit `140846f`; result in
+`~/nomad-requests/055-device-m3b-install-race.result.md`. Five runs as requested, then 20 more
+the owner approved because the five did not show 051's case.
+
+| Over 25 runs | Result |
+|--------------|--------|
+| Starts made with the marker present before and after | **343, all refused** with `CONTAINER_NOT_READY` |
+| `started_during_install` | **0** in 25 of 25 |
+| `started_at_finish` | 0 in 25 of 25 |
+| `started_after_finish` | 1, in run 14: the last start, markers `[false, false]`, its `nginx -v` exited 0 |
+| `install_code` 0, `after_started` true, `remove` exit 0 | 25 of 25 |
+
+Run 14's start was requested at …266109 with the marker already gone and ended at …266240, before
+the harness saw the install complete; the start after the install came at …266363. That is 051's
+case, a start on a written container between the marker's removal and pr-cli's exit, now told
+apart from a start during the install. 051's two cases cannot be checked afterwards (that build
+did not read the marker); they had the same shape. The case came up in 2 of 5 runs in 051 and in
+1 of 25 here, a matter of timing at the install's last moment.
+
+M3b is done: every §12 check holds on the device, with `install-race` counted against the
+marker. M4, embedding with a consumer (the hr gateway pilot), is next.
