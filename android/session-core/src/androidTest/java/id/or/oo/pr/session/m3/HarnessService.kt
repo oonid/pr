@@ -316,23 +316,33 @@ class HarnessService : Service() {
         val install = scope.async {
             PrCliCommand(host).run(listOf("install", FIXTURES.getValue(NGINX), "--override-alias", RACE)) { synchronized(lines) { lines += it } }
         }
-        val seen = waitFor(120_000) { File(containers, ".$RACE.pr-cli-installing").exists() || File(containers, RACE).exists() }
+        val marker = File(containers, ".$RACE.pr-cli-installing")
+        val seen = waitFor(120_000) { marker.exists() || File(containers, RACE).exists() }
         val options = StartOptions(args = listOf("nginx", "-v"))
-        val starts = ArrayList<String>()
-        while (!install.isCompleted && starts.size < MAX_RACE_STARTS) {
-            starts += runBlocking { supervisor.start(RACE, options) }.toString()
+        val attempts = ArrayList<Triple<Boolean, StartResult, Boolean>>()
+        while (!install.isCompleted && attempts.size < MAX_RACE_STARTS) {
+            val before = marker.exists()
+            val result = runBlocking { supervisor.start(RACE, options) }
+            attempts += Triple(before, result, marker.exists())
             Thread.sleep(200)
         }
         val code = runBlocking { install.await() }
         val after = runBlocking { supervisor.start(RACE, options) }
         waitFor(10_000) { supervisor.status(RACE).record?.observation == Observation.ENDED }
         val record = supervisor.status(RACE).record
+        val started = attempts.filter { it.second is StartResult.Started }
+        val records = store.records(RACE).associateBy { it.instance }
         journal.write(
             "install_race",
             mapOf(
                 "seen_ms" to seen,
-                "starts" to starts,
-                "started_during_install" to starts.count { it.startsWith("Started") },
+                "starts" to attempts.map { it.second.toString() },
+                "markers" to attempts.map { listOf(it.first, it.third) },
+                "started_during_install" to started.count { it.third },
+                "started_at_finish" to started.count { it.first && !it.third },
+                "started_after_finish" to started.count { !it.first },
+                "started_records" to started.mapNotNull { records[(it.second as StartResult.Started).instance] }
+                    .map { JSONObject(RuntimeRecordJson.encode(it)) },
                 "install_code" to code,
                 "install_tail" to synchronized(lines) { lines.takeLast(5) },
                 "after" to after.toString(),
