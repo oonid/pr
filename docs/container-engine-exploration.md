@@ -47,7 +47,8 @@ below, its row in §13 and the review items it settles in §15. Whether and how 
 | C1 — lifecycle observation probe | Done 2026-12-20 (requests 015 and 016): containers live as long as the app process; a killed tracer leaves its guests running untraced | `docs/plans/container-engine-c1.md` |
 | M3a — supervised lifecycle | Done 2026-12-20 (PRs #90–#92, #94, #97; requests 026 and 027): proot `PTRACE_O_EXITKILL`, runtime records and reconcile, a supervisor in `:session-core` with stop policy, logs and the foreground service; on the device every §12 check of its design passed and Test stayed 92/92 | `docs/plans/container-engine-m3.md` |
 | M3b — locks, exec and races | Done 2026-12-29 (PRs #98–#100, #102; requests 028, 051, 055): run leases held by the tracer, so a running container cannot be removed (a killed tracer's container is removable within 48 ms); `exec` beside a managed main, holding its own lease, ended before the main on stop and drained when the main ends; an app killed mid-exec leaves both interrupted; no start passes while an install's marker exists (343 of 343 refused); Test 94/94 | `docs/design/container-engine-m3b.md`, `docs/plans/container-engine-m3b.md` |
-| M4–M7 | Not started | §13 |
+| M4 — embed with a consumer | In progress: design proposed 2027-01-01 (hr gateway over the supervisor, `launch --volume`, live output, experiment E) | `docs/design/container-engine-m4.md` |
+| M5–M7 | Not started | §13 |
 
 **Install inspection on `main`.** `pr-cli inspect-install <alias> --json` is read-only. It
 reports `ready`, `busy`, `interrupted` or `absent` for an alias across the OCI and legacy
